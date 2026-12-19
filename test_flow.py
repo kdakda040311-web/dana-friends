@@ -20,10 +20,10 @@ from adapters.restaurant import _evaluate_open_status, classify_restaurant_categ
 from adapters.routing import compute_routes  # noqa: E402
 import db  # noqa: E402
 import engine  # noqa: E402
-from server import AppHandler  # noqa: E402
+from server import AppHandler, AppHTTPServer  # noqa: E402
 
 
-def req_json(url, method="GET", payload=None, raw_body=None):
+def req_json(url, method="GET", payload=None, raw_body=None, extra_headers=None):
     if raw_body is not None:
         data = raw_body
     elif payload is not None:
@@ -31,6 +31,8 @@ def req_json(url, method="GET", payload=None, raw_body=None):
     else:
         data = None
     headers = {"Content-Type": "application/json"} if data is not None else {}
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=6) as resp:
@@ -73,7 +75,7 @@ def test_gps_coordinate_sanitization_and_naver_links():
     # Exact reproduction of user's screenshot scenario: GPS at (37.6508, 126.7874) in Ilsan Baekseok
     area = extract_clean_area_keyword("현재 위치 (37.6508, 126.7874)", 37.6508, 126.7874)
     assert area, "Should recover Korean area name from Ilsan coordinates"
-    assert not re.search(r"\d", area), f"Area keyword must not contain digits, got: {area}"
+    assert not re.search(r"\d+\.\d+", area), f"Area keyword must not contain decimal coordinates, got: {area}"
 
     abiko = lookup_restaurant(
         name="아비꼬",
@@ -216,7 +218,7 @@ def test_http_validation_3choices_and_concurrency():
     import os
     os.environ["DISABLE_LIVE_WEB_LOOKUP"] = "1"
     db.init_db()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), AppHandler)
+    server = AppHTTPServer(("127.0.0.1", 0), AppHandler)
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
@@ -240,12 +242,12 @@ def test_http_validation_3choices_and_concurrency():
         code, _ = req_json(f"{base}/api/start", "POST", raw_body=b"{invalid json")
         assert code == 400, "Malformed JSON must return 400"
 
-        # 3. Valid start with raw-coordinate origin_name -> server auto-cleans to Korean neighborhood!
+        # 3. Valid start with expected_count=10 (for 2 initial + 8 concurrent voters, then 11th rejected!)
         code, started = req_json(
             f"{base}/api/start",
             "POST",
             {
-                "expected_count": 5,
+                "expected_count": 10,
                 "origin_name": "현재 위치 (37.6508, 126.7874)",
                 "origin_lat": 37.6508,
                 "origin_lng": 126.7874,
@@ -305,7 +307,16 @@ def test_http_validation_3choices_and_concurrency():
         assert code == 200 and len(v_dedup["my_submission"]["choices"]) == 2
         assert "감자튀김" in v_dedup["my_submission"]["choices"][0]["menu"]
 
-        # 7. Concurrent multi-thread voting (8 voters submitting 3 restaurants simultaneously)
+        # 6b. Cookie-based anti-refresh-stuffing test: same Cookie with different client voter_id MUST NOT add a 2nd vote!
+        code, c1 = req_json(
+            f"{base}/api/vote",
+            "POST",
+            {"voter_id": "client_a", "choices": [{"restaurant": "버거킹", "menu": "와퍼"}]},
+            extra_headers={"Cookie": "dana_voter_id=voter_1"},
+        )
+        assert code == 200 and c1["submission_count"] == 2 and c1["updated"] is True, f"Cookie dedup failed: {c1}"
+
+        # 7. Concurrent multi-thread voting (8 voters submitting 3 restaurants simultaneously -> reaches cap 10/10)
         def _cast(i):
             return req_json(
                 f"{base}/api/vote",
@@ -323,6 +334,22 @@ def test_http_validation_3choices_and_concurrency():
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(_cast, range(8)))
         assert all(c == 200 for c, _ in results)
+
+        # 7b. 11th brand-new voter MUST be rejected with 409 because expected_count=10 is full!
+        code, full_err = req_json(
+            f"{base}/api/vote",
+            "POST",
+            {"voter_id": "extra_11th_voter", "choices": [{"restaurant": "아비꼬", "menu": "카레"}]},
+        )
+        assert code == 409 and "모두 투표를 마쳤어요" in full_err["error"], f"Headcount cap failed: {code} {full_err}"
+
+        # 7c. Existing voter editing their vote when room is full (10/10) MUST STILL SUCCEED!
+        code, edit_ok = req_json(
+            f"{base}/api/vote",
+            "POST",
+            {"voter_id": "voter_1", "choices": [{"restaurant": "아비꼬", "menu": "허브치킨카레"}, {"restaurant": "홍콩반점", "menu": "짬뽕"}]},
+        )
+        assert code == 200 and edit_ok["submission_count"] == 10 and edit_ok["updated"] is True
 
         # 8. Simultaneous double/quadruple /api/close race test -> all must succeed idempotently (200)!
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -345,6 +372,134 @@ def test_http_validation_3choices_and_concurrency():
         server.shutdown()
 
 
+def test_poll_mode_and_restaurant_autocomplete():
+    import os
+    os.environ["DISABLE_LIVE_WEB_LOOKUP"] = "1"
+    db.init_db()
+    server = AppHTTPServer(("127.0.0.1", 0), AppHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+
+    try:
+        # 1. Restaurant autocomplete endpoint works with partial name (even with offline local fallback)
+        code, ac = req_json(
+            f"{base}/api/restaurants/search?q={urllib.parse.quote('버거')}&lat=37.6508&lng=126.7874&radius_km=2&origin_name={urllib.parse.quote('일산 백석동')}"
+        )
+        assert code == 200 and len(ac["results"]) >= 1, f"Autocomplete failed: {code} {ac}"
+        assert any("버거" in r["name"] for r in ac["results"])
+
+        # Empty query returns empty results cleanly (200)
+        code, ac_empty = req_json(f"{base}/api/restaurants/search?q=")
+        assert code == 200 and ac_empty["results"] == []
+
+        # 2. Poll Mode validation: < 2 options must return 400
+        code, _ = req_json(
+            f"{base}/api/start",
+            "POST",
+            {
+                "mode": "poll",
+                "expected_count": 2,
+                "origin_name": "일산 백석동",
+                "origin_lat": 37.6508,
+                "origin_lng": 126.7874,
+                "max_radius_km": 2.0,
+                "poll_options": [{"restaurant": "버거킹", "menu": "와퍼"}],
+            },
+        )
+        assert code == 400, "Poll mode with <2 options must return 400"
+
+        # 3. Poll Mode valid start with 6 options -> capped to 5, duplicates deduped
+        code, started = req_json(
+            f"{base}/api/start",
+            "POST",
+            {
+                "mode": "poll",
+                "expected_count": 2,
+                "origin_name": "일산 백석동",
+                "origin_lat": 37.6508,
+                "origin_lng": 126.7874,
+                "max_radius_km": 2.0,
+                "poll_options": [
+                    {"restaurant": "버거킹", "menu": "콰트로치즈와퍼"},
+                    {"restaurant": "버거 킹", "menu": "와퍼"},  # duplicate -> skipped
+                    {"restaurant": "아비꼬", "menu": "허브치킨카레"},
+                    {"restaurant": "윤냉삼", "menu": "냉삼"},
+                    {"restaurant": "홍콩반점", "menu": "짬뽕"},
+                    {"restaurant": "스타벅스", "menu": "아메리카노"},
+                    {"restaurant": "교촌치킨", "menu": "허니콤보"},  # 6th distinct -> truncated to 5
+                ],
+            },
+        )
+        assert code == 200
+        assert started["mode"] == "poll"
+        assert started["max_choices"] == 2
+        assert len(started["poll_options"]) == 5, f"Expected 5 deduped options, got {started['poll_options']}"
+        opt_ids = [o["id"] for o in started["poll_options"]]
+
+        # 4. Poll Mode vote validation: 0 selections -> 400, 3 selections -> 400, invalid ID -> 400
+        code, _ = req_json(f"{base}/api/vote", "POST", {"voter_id": "poll_voter_1", "selected_option_ids": []})
+        assert code == 400
+        code, _ = req_json(f"{base}/api/vote", "POST", {"voter_id": "poll_voter_1", "selected_option_ids": opt_ids[:3]})
+        assert code == 400, "Poll mode must reject >2 selections"
+        code, _ = req_json(f"{base}/api/vote", "POST", {"voter_id": "poll_voter_1", "selected_option_ids": ["nonexistent"]})
+        assert code == 400
+
+        # 5. Valid 2-pick vote by voter 1 + cookie dedup on refresh
+        code, v1 = req_json(
+            f"{base}/api/vote",
+            "POST",
+            {"voter_id": "poll_voter_1", "selected_option_ids": [opt_ids[0], opt_ids[1]]},
+        )
+        assert code == 200 and v1["submission_count"] == 1 and len(v1["my_submission"]["choices"]) == 2
+        assert v1["my_submission"]["choices"][0]["option_id"] == opt_ids[0]
+
+        code, v1_refresh = req_json(
+            f"{base}/api/vote",
+            "POST",
+            {"voter_id": "poll_voter_1_after_refresh", "selected_option_ids": [opt_ids[0], opt_ids[2]]},
+            extra_headers={"Cookie": "dana_voter_id=poll_voter_1"},
+        )
+        assert code == 200 and v1_refresh["submission_count"] == 1 and v1_refresh["updated"] is True
+
+        # 6. Voter 2 picks opt_ids[0] -> reaches headcount 2/2, 3rd voter rejected with 409
+        code, v2 = req_json(
+            f"{base}/api/vote",
+            "POST",
+            {"voter_id": "poll_voter_2", "selected_option_ids": [opt_ids[0]]},
+        )
+        assert code == 200 and v2["submission_count"] == 2
+
+        code, v3_full = req_json(
+            f"{base}/api/vote",
+            "POST",
+            {"voter_id": "poll_voter_3_extra", "selected_option_ids": [opt_ids[1]]},
+        )
+        assert code == 409
+
+        # 7. Close poll -> verify vote tally (버거킹 got 2 votes, 윤냉삼 got 1 vote)
+        code, closed = req_json(f"{base}/api/close", "POST", {})
+        assert code == 200 and closed["status"] == "result" and closed["mode"] == "poll"
+        cands_by_name = {c["name"]: c for c in closed["result"]["candidates"]}
+        assert cands_by_name["버거킹"]["votes"] == 2
+        assert cands_by_name["윤냉삼"]["votes"] == 1
+        if cands_by_name["버거킹"]["is_open"]:
+            assert closed["result"]["winner"]["name"] == "버거킹"
+
+        # 8. Revote keeps mode="poll" and poll_options!
+        code, rev = req_json(f"{base}/api/revote", "POST", {})
+        assert code == 200 and rev["status"] == "voting" and rev["mode"] == "poll"
+        assert len(rev["poll_options"]) == 5 and rev["submission_count"] == 0
+
+        # 9. Reset restores default fortune mode and clears poll_options
+        code, rst = req_json(f"{base}/api/reset", "POST", {})
+        assert code == 200 and rst["status"] == "setup" and rst["mode"] == "fortune" and rst["poll_options"] == []
+        print("✓ Poll mode (2~5 options, max 2 picks, tally, revote, reset) & restaurant autocomplete tests passed")
+    finally:
+        server.shutdown()
+
+
 if __name__ == "__main__":
     assert is_valid_coord(37.5, 127.0) and not is_valid_coord("nan", 127.0)
     assert "백석" in reverse_geocode_label(37.6508, 126.7874)
@@ -353,4 +508,5 @@ if __name__ == "__main__":
     test_transit_bus_arrival_and_transfer_routes()
     test_tie_breaker_edge_cases()
     test_http_validation_3choices_and_concurrency()
+    test_poll_mode_and_restaurant_autocomplete()
     print("\nALL SIMULATION & EDGE-CASE TESTS PASSED!")

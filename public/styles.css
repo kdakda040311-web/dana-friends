@@ -2051,6 +2051,238 @@ body {
   font-size: 15.5px;
 }
 
+/* Mode Picker (Fortune Cookie vs Poll Mode) */
+.ct-mode-picker {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.ct-mode-card {
+  border: 1.5px solid var(--ct-border-strong);
+  background: var(--ct-surface-subtle);
+  border-radius: 16px;
+  padding: 14px 13px;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: all 0.16s ease;
+}
+
+.ct-mode-card:hover {
+  border-color: #b7becb;
+}
+
+.ct-mode-card.active {
+  background: var(--ct-obsidian);
+  border-color: var(--ct-obsidian);
+  color: #ffffff;
+  box-shadow: 0 10px 22px rgba(21, 23, 28, 0.18);
+}
+
+.ct-mode-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+
+.ct-mode-emoji {
+  font-size: 22px;
+  line-height: 1;
+}
+
+.ct-mode-check {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #e6e8ee;
+  color: var(--ct-ink-2);
+}
+
+.ct-mode-card.active .ct-mode-check {
+  background: var(--ct-scarlet);
+  color: #ffffff;
+}
+
+.ct-mode-card-title {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.ct-mode-card-desc {
+  font-size: 11.5px;
+  line-height: 1.42;
+  color: var(--ct-ink-2);
+}
+
+.ct-mode-card.active .ct-mode-card-desc {
+  color: rgba(255, 255, 255, 0.72);
+}
+
+/* Poll Setup & Voting Cards */
+.ct-poll-setup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.ct-poll-choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-bottom: 16px;
+}
+
+.ct-poll-choice-btn {
+  width: 100%;
+  border: 1.5px solid var(--ct-border-strong);
+  background: #ffffff;
+  border-radius: 15px;
+  padding: 14px 15px;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  transition: all 0.15s ease;
+}
+
+.ct-poll-choice-btn:hover {
+  border-color: #aeb5c4;
+}
+
+.ct-poll-choice-btn.selected {
+  border-color: var(--ct-scarlet);
+  background: var(--ct-scarlet-soft);
+  box-shadow: 0 6px 18px rgba(255, 61, 0, 0.1);
+}
+
+.ct-poll-choice-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.ct-poll-num {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: #eef0f4;
+  color: var(--ct-ink-2);
+  font-size: 12px;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.ct-poll-choice-btn.selected .ct-poll-num {
+  background: var(--ct-scarlet);
+  color: #ffffff;
+}
+
+.ct-poll-rest {
+  font-size: 15.5px;
+  font-weight: 800;
+  color: var(--ct-ink);
+}
+
+.ct-poll-menu {
+  font-size: 12.5px;
+  color: var(--ct-ink-2);
+  margin-top: 2px;
+}
+
+.ct-poll-check-circle {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid var(--ct-border-strong);
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 900;
+  color: transparent;
+  flex-shrink: 0;
+}
+
+.ct-poll-choice-btn.selected .ct-poll-check-circle {
+  background: var(--ct-scarlet);
+  border-color: var(--ct-scarlet);
+  color: #ffffff;
+}
+
+/* Restaurant Autocomplete Dropdown */
+.ct-ac-wrap {
+  position: relative;
+}
+
+.ct-ac-dropdown {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 5px);
+  z-index: 35;
+  background: #ffffff;
+  border: 1px solid var(--ct-border-strong);
+  border-radius: 13px;
+  box-shadow: 0 14px 32px rgba(17, 19, 23, 0.14);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.ct-ac-item {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--ct-border);
+  background: transparent;
+  padding: 10px 13px;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ct-ac-item:last-child {
+  border-bottom: 0;
+}
+
+.ct-ac-item:hover {
+  background: var(--ct-scarlet-soft);
+}
+
+.ct-ac-name {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--ct-ink);
+}
+
+.ct-ac-meta {
+  font-size: 11.5px;
+  color: var(--ct-ink-2);
+  margin-top: 1px;
+}
+
+.ct-ac-dist {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ct-scarlet);
+  flex-shrink: 0;
+}
+
 /* Toast */
 .ct-toast {
   position: fixed;

@@ -58,6 +58,34 @@
           <p class="ct-hero-desc">인원·위치·반경만 세팅하고 시작하면 각자 익명으로 3곳까지 픽할 수 있어요.</p>
         </div>
 
+        <!-- Mode Selector: Fortune Cookie Mode vs Poll Mode -->
+        <div class="ct-card">
+          <div class="ct-card-head">
+            <div>
+              <span class="ct-step-num">MODE SELECT</span>
+              <h2 class="ct-card-title">진행 모드를 선택하세요</h2>
+            </div>
+          </div>
+          <div class="ct-mode-picker" id="setup-mode-picker">
+            <button type="button" class="ct-mode-card active" data-mode="fortune">
+              <div class="ct-mode-card-top">
+                <span class="ct-mode-emoji" aria-hidden="true">🥠</span>
+                <span class="ct-mode-check">선택됨</span>
+              </div>
+              <strong class="ct-mode-card-title">포츈쿠키 모드</strong>
+              <span class="ct-mode-card-desc">각자 자유롭게 3곳씩 입력 후<br />포츈쿠키로 짜잔 결과 공개</span>
+            </button>
+            <button type="button" class="ct-mode-card" data-mode="poll">
+              <div class="ct-mode-card-top">
+                <span class="ct-mode-emoji" aria-hidden="true">🗳️</span>
+                <span class="ct-mode-check">선택</span>
+              </div>
+              <strong class="ct-mode-card-title">투표 모드</strong>
+              <span class="ct-mode-card-desc">방장이 후보 2~5개 세팅 후<br />친구들이 2개씩 골라 투표</span>
+            </button>
+          </div>
+        </div>
+
         <!-- Step 01: Headcount -->
         <div class="ct-card">
           <div class="ct-card-head">
@@ -180,6 +208,24 @@
           </div>
         </div>
 
+        <!-- Step 04 (Poll Mode Only): Host Configures 2~5 Poll Options -->
+        <div id="poll-setup-card" class="ct-card hidden">
+          <div class="ct-card-head">
+            <div>
+              <span class="ct-step-num">STEP 04 · POLL OPTIONS</span>
+              <h2 class="ct-card-title">투표 후보를 등록하세요</h2>
+              <p class="ct-route-sub">최소 2개 ~ 최대 5개 등록 · 참여자는 1인당 최대 2개 선택</p>
+            </div>
+            <span id="poll-opt-count-tag" class="ct-accent-tag">0/5개</span>
+          </div>
+
+          <div id="poll-setup-list" class="ct-poll-setup-list"></div>
+
+          <button id="btn-add-poll-opt" class="ct-add-pick-btn" type="button">
+            + 투표 후보 추가하기 (최대 5개)
+          </button>
+        </div>
+
         <div class="ct-cta-area">
           <button id="btn-start-session" class="ct-btn-scarlet" type="button" disabled>
             시작~
@@ -233,14 +279,18 @@
                 <span class="ct-pick-req">필수</span>
               </div>
               <div class="ct-field-group">
-                <input
-                  id="input-restaurant-1"
-                  class="ct-input"
-                  type="text"
-                  placeholder="식당명 (예: 윤냉삼, 웨스턴돔 윤냉삼, 아비꼬)"
-                  maxlength="50"
-                  required
-                />
+                <div class="ct-ac-wrap">
+                  <input
+                    id="input-restaurant-1"
+                    class="ct-input ct-rest-ac-input"
+                    type="text"
+                    placeholder="식당명 검색 또는 직접 입력 (예: 포폴로, 윤냉삼, 이삭)"
+                    maxlength="50"
+                    autocomplete="off"
+                    required
+                  />
+                  <div class="ct-ac-dropdown hidden"></div>
+                </div>
                 <input
                   id="input-menu-1"
                   class="ct-input"
@@ -258,13 +308,17 @@
                 <button id="btn-remove-slot2" class="ct-pick-remove" type="button">삭제</button>
               </div>
               <div class="ct-field-group">
-                <input
-                  id="input-restaurant-2"
-                  class="ct-input"
-                  type="text"
-                  placeholder="두 번째 후보 식당명"
-                  maxlength="50"
-                />
+                <div class="ct-ac-wrap">
+                  <input
+                    id="input-restaurant-2"
+                    class="ct-input ct-rest-ac-input"
+                    type="text"
+                    placeholder="두 번째 후보 식당명 검색 또는 입력"
+                    maxlength="50"
+                    autocomplete="off"
+                  />
+                  <div class="ct-ac-dropdown hidden"></div>
+                </div>
                 <input
                   id="input-menu-2"
                   class="ct-input"
@@ -282,13 +336,17 @@
                 <button id="btn-remove-slot3" class="ct-pick-remove" type="button">삭제</button>
               </div>
               <div class="ct-field-group">
-                <input
-                  id="input-restaurant-3"
-                  class="ct-input"
-                  type="text"
-                  placeholder="세 번째 후보 식당명"
-                  maxlength="50"
-                />
+                <div class="ct-ac-wrap">
+                  <input
+                    id="input-restaurant-3"
+                    class="ct-input ct-rest-ac-input"
+                    type="text"
+                    placeholder="세 번째 후보 식당명 검색 또는 입력"
+                    maxlength="50"
+                    autocomplete="off"
+                  />
+                  <div class="ct-ac-dropdown hidden"></div>
+                </div>
                 <input
                   id="input-menu-3"
                   class="ct-input"
@@ -309,6 +367,24 @@
               익명으로 픽 제출하기
             </button>
           </form>
+        </div>
+
+        <!-- Poll Mode Voting Card (Pick up to 2 from Host's 2~5 Options) -->
+        <div id="poll-vote-card" class="ct-card hidden">
+          <div class="ct-card-head">
+            <div>
+              <span class="ct-step-num">POLL VOTE</span>
+              <h2 class="ct-card-title">가고 싶은 곳을 골라주세요</h2>
+              <p class="ct-route-sub">방장이 올린 후보 중 인당 최대 2개까지 선택할 수 있어요</p>
+            </div>
+            <span id="poll-pick-counter" class="ct-accent-tag">0/2 선택</span>
+          </div>
+
+          <div id="poll-options-container" class="ct-poll-choice-list"></div>
+
+          <button id="btn-submit-poll" class="ct-btn-scarlet" type="button" disabled>
+            익명으로 투표 제출하기
+          </button>
         </div>
 
         <!-- Submitted Confirmation State -->

@@ -5,9 +5,11 @@ import mimetypes
 import os
 import queue
 import re
+import secrets
 import sys
 import threading
 import urllib.parse
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -25,6 +27,7 @@ from adapters.geocode import (  # noqa: E402
     reverse_geocode_label,
     search_locations,
 )
+from adapters.restaurant import search_nearby_restaurants  # noqa: E402
 from adapters.routing import compute_routes  # noqa: E402
 import db  # noqa: E402
 import engine  # noqa: E402
@@ -119,8 +122,10 @@ def build_public_state(voter_id=None, host_token=None):
     return {
         "app_name": session["app_name"],
         "status": session["status"],
+        "mode": session.get("mode") or "fortune",
+        "poll_options": session.get("poll_options") or [],
         "expected_count": session["expected_count"],
-        "max_choices": session["max_choices"] or 3,
+        "max_choices": session["max_choices"] or (2 if session.get("mode") == "poll" else 3),
         "origin_name": origin_display,
         "origin_lat": session["origin_lat"],
         "origin_lng": session["origin_lng"],
@@ -160,10 +165,43 @@ def broadcast_state(reason="update"):
 class AppHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def handle(self):
+        """Suppress noisy BrokenPipe/ConnectionReset tracebacks when mobile browsers drop keep-alive sockets."""
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+
     def log_message(self, fmt, *args):
         if os.environ.get("QUIET_LOGS") == "1":
             return
         sys.stderr.write(f"[menu-vote] {self.address_string()} - {fmt % args}\n")
+
+    def _get_cookie_voter_id(self):
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:
+            return ""
+        morsel = jar.get("dana_voter_id")
+        if not morsel:
+            return ""
+        val = _sanitize_text(morsel.value, 80)
+        return val if re.match(r"^[A-Za-z0-9_-]{4,80}$", val) else ""
+
+    def _resolve_voter_id(self, client_voter_id=""):
+        """Prefer persistent HTTP cookie so page refreshes / new tabs on the same device share 1 voter identity."""
+        cookie_vid = self._get_cookie_voter_id()
+        if cookie_vid:
+            return cookie_vid, None
+        clean_client = _sanitize_text(client_voter_id, 80)
+        if clean_client and re.match(r"^[A-Za-z0-9_-]{4,80}$", clean_client):
+            return clean_client, clean_client
+        new_id = "v_" + secrets.token_hex(8)
+        return new_id, new_id
 
     def _safe_write(self, data_bytes):
         try:
@@ -172,13 +210,18 @@ class AppHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    def _send_json(self, data, status=200):
+    def _send_json(self, data, status=200, set_voter_cookie=None):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if set_voter_cookie:
+                self.send_header(
+                    "Set-Cookie",
+                    f"dana_voter_id={set_voter_cookie}; Path=/; Max-Age=2592000; SameSite=Lax; HttpOnly",
+                )
             self.end_headers()
             self._safe_write(body)
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -271,14 +314,40 @@ class AppHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/state":
-            voter_id = _sanitize_text((qs.get("voter_id") or [""])[0], 80)
+            raw_vid = _sanitize_text((qs.get("voter_id") or [""])[0], 80)
+            voter_id, set_cookie = self._resolve_voter_id(raw_vid)
             host_token = _sanitize_text((qs.get("host_token") or [""])[0], 80)
-            self._send_json(build_public_state(voter_id=voter_id, host_token=host_token))
+            state = build_public_state(voter_id=voter_id, host_token=host_token)
+            state["voter_id"] = voter_id
+            self._send_json(state, set_voter_cookie=set_cookie)
             return
 
         if path == "/api/locations/search":
             q = _sanitize_text((qs.get("q") or [""])[0], 80)
             results = search_locations(q, limit=8)
+            self._send_json({"results": results})
+            return
+
+        if path == "/api/restaurants/search":
+            q = _sanitize_text((qs.get("q") or [""])[0], 50)
+            lat_r = (qs.get("lat") or [""])[0]
+            lng_r = (qs.get("lng") or [""])[0]
+            oname = _sanitize_text((qs.get("origin_name") or [""])[0], 80)
+            rad_r = (qs.get("radius_km") or ["2.0"])[0]
+            try:
+                rad = max(0.3, min(20.0, float(rad_r)))
+            except ValueError:
+                rad = 2.0
+            lat_v = float(lat_r) if is_valid_coord(lat_r, lng_r) else None
+            lng_v = float(lng_r) if is_valid_coord(lat_r, lng_r) else None
+            results = search_nearby_restaurants(
+                q,
+                origin_lat=lat_v,
+                origin_lng=lng_v,
+                origin_name=oname,
+                max_radius_km=rad,
+                limit=6,
+            )
             self._send_json({"results": results})
             return
 
@@ -384,12 +453,54 @@ class AppHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "탐색 반경은 0.2km~30km 사이로 설정해 주세요."}, status=400)
                 return
 
-            max_choices = 3
-            try:
-                if body.get("max_choices") is not None:
-                    max_choices = max(1, min(3, int(body.get("max_choices"))))
-            except (TypeError, ValueError):
-                max_choices = 3
+            mode = "poll" if body.get("mode") == "poll" else "fortune"
+            poll_options = []
+            if mode == "poll":
+                raw_opts = body.get("poll_options")
+                if not isinstance(raw_opts, list):
+                    self._send_json({"error": "투표 모드에서는 선택지를 2~5개 입력해 주세요."}, status=400)
+                    return
+                seen_opt_keys = set()
+                for idx, item in enumerate(raw_opts, start=1):
+                    if len(poll_options) >= 5:
+                        break
+                    if not isinstance(item, dict):
+                        continue
+                    r_name = _sanitize_text(item.get("restaurant"), 50)
+                    m_name = _sanitize_text(item.get("menu"), 50)
+                    if not r_name and m_name:
+                        self._send_json(
+                            {"error": f"선택지 {idx}의 메뉴만 입력되었어요. 식당 이름도 적어주세요."},
+                            status=400,
+                        )
+                        return
+                    if not r_name:
+                        continue
+                    norm_k = engine.normalize_restaurant_name(r_name)
+                    if not norm_k or norm_k in seen_opt_keys:
+                        continue
+                    seen_opt_keys.add(norm_k)
+                    poll_options.append(
+                        {
+                            "id": f"opt_{len(poll_options) + 1}",
+                            "restaurant": r_name,
+                            "menu": m_name,
+                        }
+                    )
+                if len(poll_options) < 2:
+                    self._send_json(
+                        {"error": "투표 모드는 서로 다른 식당 선택지를 최소 2개(최대 5개) 입력해 주세요."},
+                        status=400,
+                    )
+                    return
+
+            max_choices = 2 if mode == "poll" else 3
+            if mode == "fortune":
+                try:
+                    if body.get("max_choices") is not None:
+                        max_choices = max(1, min(3, int(body.get("max_choices"))))
+                except (TypeError, ValueError):
+                    max_choices = 3
 
             session = db.start_session(
                 expected_count=expected_count,
@@ -398,6 +509,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 origin_lng=float(origin_lng),
                 max_radius_km=max_radius_km,
                 max_choices=max_choices,
+                mode=mode,
+                poll_options=poll_options if mode == "poll" else None,
             )
             broadcast_state("started")
             state = build_public_state(host_token=session["host_token"])
@@ -416,61 +529,106 @@ class AppHandler(BaseHTTPRequestHandler):
             if session["status"] != "voting":
                 self._send_json({"error": "현재 투표 진행 중이 아닙니다."}, status=409)
                 return
-            voter_id = _sanitize_text(body.get("voter_id"), 80)
-            raw_choices = body.get("choices")
-            if not voter_id:
-                self._send_json({"error": "익명 세션 ID가 필요합니다."}, status=400)
-                return
-            if not isinstance(raw_choices, list):
-                self._send_json({"error": "후보 목록 형식이 올바르지 않습니다."}, status=400)
-                return
-
-            max_c = session["max_choices"] or 3
-            dedup_by_key = {}
-            ordered_keys = []
-            for idx, item in enumerate(raw_choices[:max_c], start=1):
-                if not isinstance(item, dict):
-                    continue
-                r_name = _sanitize_text(item.get("restaurant"), 50)
-                m_name = _sanitize_text(item.get("menu"), 50)
-                if not r_name and m_name:
-                    self._send_json(
-                        {"error": f"후보 {idx}의 메뉴만 입력되었어요. 식당 이름도 함께 적어주세요."},
-                        status=400,
-                    )
+            raw_vid = _sanitize_text(body.get("voter_id"), 80)
+            voter_id, set_cookie = self._resolve_voter_id(raw_vid)
+            if session.get("mode") == "poll":
+                # Poll mode: voter selects 1~2 options from host's predefined poll_options (max 5)
+                opt_map = {o["id"]: o for o in (session.get("poll_options") or [])}
+                selected_ids = body.get("selected_option_ids")
+                if not isinstance(selected_ids, list):
+                    self._send_json({"error": "후보 선택 목록이 올바르지 않습니다."}, status=400)
                     return
-                if not r_name:
-                    continue
-                norm_key = engine.normalize_restaurant_name(r_name)
-                if not norm_key:
-                    continue
-                if norm_key not in dedup_by_key:
-                    dedup_by_key[norm_key] = {"restaurant": r_name, "menus": []}
-                    ordered_keys.append(norm_key)
-                if m_name and m_name not in dedup_by_key[norm_key]["menus"]:
-                    dedup_by_key[norm_key]["menus"].append(m_name)
+                unique_ids = []
+                for oid in selected_ids:
+                    s_oid = _sanitize_text(oid, 20)
+                    if s_oid in opt_map and s_oid not in unique_ids:
+                        unique_ids.append(s_oid)
+                if not unique_ids:
+                    self._send_json({"error": "가고 싶은 후보를 최소 1개(최대 2개) 선택해 주세요."}, status=400)
+                    return
+                if len(unique_ids) > 2:
+                    self._send_json({"error": "투표 모드에서는 인당 최대 2개까지 선택할 수 있어요."}, status=400)
+                    return
+                cleaned = [
+                    {
+                        "option_id": oid,
+                        "restaurant": opt_map[oid]["restaurant"],
+                        "menu": opt_map[oid].get("menu", ""),
+                    }
+                    for oid in unique_ids
+                ]
+            else:
+                raw_choices = body.get("choices")
+                if not isinstance(raw_choices, list):
+                    self._send_json({"error": "후보 목록 형식이 올바르지 않습니다."}, status=400)
+                    return
 
-            cleaned = [
-                {
-                    "restaurant": dedup_by_key[k]["restaurant"],
-                    "menu": ", ".join(dedup_by_key[k]["menus"])[:60],
-                }
-                for k in ordered_keys
-            ]
+                max_c = session["max_choices"] or 3
+                dedup_by_key = {}
+                ordered_keys = []
+                for idx, item in enumerate(raw_choices[:max_c], start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    r_name = _sanitize_text(item.get("restaurant"), 50)
+                    m_name = _sanitize_text(item.get("menu"), 50)
+                    if not r_name and m_name:
+                        self._send_json(
+                            {"error": f"후보 {idx}의 메뉴만 입력되었어요. 식당 이름도 함께 적어주세요."},
+                            status=400,
+                        )
+                        return
+                    if not r_name:
+                        continue
+                    norm_key = engine.normalize_restaurant_name(r_name)
+                    if not norm_key:
+                        continue
+                    if norm_key not in dedup_by_key:
+                        dedup_by_key[norm_key] = {"restaurant": r_name, "menus": []}
+                        ordered_keys.append(norm_key)
+                    if m_name and m_name not in dedup_by_key[norm_key]["menus"]:
+                        dedup_by_key[norm_key]["menus"].append(m_name)
 
-            if not cleaned:
-                self._send_json({"error": "가고 싶은 식당 이름을 최소 1곳 입력해 주세요."}, status=400)
+                cleaned = [
+                    {
+                        "restaurant": dedup_by_key[k]["restaurant"],
+                        "menu": ", ".join(dedup_by_key[k]["menus"])[:60],
+                    }
+                    for k in ordered_keys
+                ]
+
+                if not cleaned:
+                    self._send_json({"error": "가고 싶은 식당 이름을 최소 1곳 입력해 주세요."}, status=400)
+                    return
+
+            res_up = db.upsert_submission(
+                session["round_num"],
+                voter_id,
+                cleaned,
+                expected_count=session["expected_count"],
+            )
+            if not res_up["ok"]:
+                self._send_json(
+                    {
+                        "error": f"이미 설정된 인원({session['expected_count']}명)이 모두 투표를 마쳤어요!",
+                        "submission_count": res_up["submission_count"],
+                        "expected_count": session["expected_count"],
+                    },
+                    status=409,
+                    set_voter_cookie=set_cookie,
+                )
                 return
 
-            count = db.upsert_submission(session["round_num"], voter_id, cleaned)
             broadcast_state("voted")
             self._send_json(
                 {
                     "ok": True,
-                    "submission_count": count,
+                    "updated": res_up["updated"],
+                    "voter_id": voter_id,
+                    "submission_count": res_up["submission_count"],
                     "expected_count": session["expected_count"],
                     "my_submission": {"choices": cleaned},
-                }
+                },
+                set_voter_cookie=set_cookie,
             )
             return
 
@@ -522,11 +680,15 @@ class AppHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "지원하지 않는 API 경로입니다."}, status=404)
 
 
+class AppHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = True
+
+
 def run_server():
     host = os.environ.get("HOST", "0.0.0.0")
     port = int(os.environ.get("PORT", "8765"))
-    server = ThreadingHTTPServer((host, port), AppHandler)
-    server.daemon_threads = True
+    server = AppHTTPServer((host, port), AppHandler)
     print(f"단아와 친구들 서버 실행 중: http://localhost:{port}", flush=True)
     try:
         server.serve_forever()

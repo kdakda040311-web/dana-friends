@@ -42,6 +42,8 @@ def init_db():
                     id TEXT PRIMARY KEY,
                     app_name TEXT NOT NULL DEFAULT '단아와 친구들',
                     status TEXT NOT NULL DEFAULT 'setup',
+                    mode TEXT NOT NULL DEFAULT 'fortune',
+                    poll_options_json TEXT,
                     host_token TEXT,
                     expected_count INTEGER,
                     max_choices INTEGER NOT NULL DEFAULT 3,
@@ -67,6 +69,13 @@ def init_db():
                 );
                 """
             )
+            # Safe auto-migration for existing SQLite databases
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(session_state)").fetchall()}
+            if "mode" not in cols:
+                conn.execute("ALTER TABLE session_state ADD COLUMN mode TEXT NOT NULL DEFAULT 'fortune'")
+            if "poll_options_json" not in cols:
+                conn.execute("ALTER TABLE session_state ADD COLUMN poll_options_json TEXT")
+
             existing = conn.execute(
                 "SELECT id FROM session_state WHERE id = ?", (SESSION_ID,)
             ).fetchone()
@@ -74,17 +83,12 @@ def init_db():
                 conn.execute(
                     """
                     INSERT INTO session_state (
-                        id, app_name, status, host_token, expected_count,
+                        id, app_name, status, mode, poll_options_json, host_token, expected_count,
                         max_choices, origin_name, origin_lat, origin_lng,
                         max_radius_km, round_num, result_json, updated_at
-                    ) VALUES (?, '단아와 친구들', 'setup', NULL, NULL, 3, NULL, NULL, NULL, NULL, 1, NULL, ?)
+                    ) VALUES (?, '단아와 친구들', 'setup', 'fortune', NULL, NULL, NULL, 3, NULL, NULL, NULL, NULL, 1, NULL, ?)
                     """,
                     (SESSION_ID, time.time()),
-                )
-            else:
-                conn.execute(
-                    "UPDATE session_state SET max_choices = 3 WHERE id = ? AND max_choices < 3",
-                    (SESSION_ID,),
                 )
             conn.commit()
         finally:
@@ -95,6 +99,9 @@ def _row_to_state(row):
     if not row:
         return None
     d = dict(row)
+    d["mode"] = d.get("mode") or "fortune"
+    d["poll_options"] = json.loads(d["poll_options_json"]) if d.get("poll_options_json") else []
+    d.pop("poll_options_json", None)
     d["result"] = json.loads(d["result_json"]) if d.get("result_json") else None
     d.pop("result_json", None)
     return d
@@ -120,12 +127,20 @@ def start_session(
     max_radius_km,
     max_choices=3,
     host_token=None,
+    mode="fortune",
+    poll_options=None,
 ):
     now = time.time()
     token = host_token or secrets.token_hex(16)
     expected = max(2, min(30, int(expected_count)))
     radius = max(0.2, min(30.0, float(max_radius_km)))
-    max_c = max(1, min(5, int(max_choices or 3)))
+    clean_mode = "poll" if mode == "poll" else "fortune"
+    max_c = 2 if clean_mode == "poll" else max(1, min(5, int(max_choices or 3)))
+    poll_json = (
+        json.dumps(poll_options, ensure_ascii=False)
+        if (clean_mode == "poll" and poll_options)
+        else None
+    )
 
     with _LOCK:
         conn = _connect()
@@ -138,6 +153,8 @@ def start_session(
                 """
                 UPDATE session_state
                 SET status = 'voting',
+                    mode = ?,
+                    poll_options_json = ?,
                     host_token = ?,
                     expected_count = ?,
                     max_choices = ?,
@@ -151,6 +168,8 @@ def start_session(
                 WHERE id = ?
                 """,
                 (
+                    clean_mode,
+                    poll_json,
                     token,
                     expected,
                     max_c,
@@ -173,7 +192,7 @@ def start_session(
 
 
 def reset_session():
-    """Clear ALL filters, location, radius, headcount, votes, and results back to initial setup."""
+    """Clear ALL filters, mode, poll options, location, radius, headcount, votes, and results back to setup."""
     now = time.time()
     with _LOCK:
         conn = _connect()
@@ -187,6 +206,8 @@ def reset_session():
                 """
                 UPDATE session_state
                 SET status = 'setup',
+                    mode = 'fortune',
+                    poll_options_json = NULL,
                     host_token = NULL,
                     expected_count = NULL,
                     max_choices = 3,
@@ -278,7 +299,8 @@ def get_voter_submission(round_num, voter_id):
             conn.close()
 
 
-def upsert_submission(round_num, voter_id, choices):
+def upsert_submission(round_num, voter_id, choices, expected_count=None):
+    """Atomically insert or update a voter's ballot, enforcing max headcount cap for new voters."""
     now = time.time()
     payload = json.dumps(choices, ensure_ascii=False)
     with _LOCK:
@@ -293,7 +315,11 @@ def upsert_submission(round_num, voter_id, choices):
                     "UPDATE submissions SET choices_json = ?, updated_at = ? WHERE id = ?",
                     (payload, now, existing["id"]),
                 )
+                updated = True
             else:
+                cur_count = get_submission_count(round_num)
+                if expected_count is not None and cur_count >= int(expected_count):
+                    return {"ok": False, "reason": "full", "submission_count": cur_count}
                 conn.execute(
                     """
                     INSERT INTO submissions (session_id, round_num, voter_id, choices_json, created_at, updated_at)
@@ -301,8 +327,13 @@ def upsert_submission(round_num, voter_id, choices):
                     """,
                     (SESSION_ID, round_num, voter_id, payload, now, now),
                 )
+                updated = False
             conn.commit()
-            return get_submission_count(round_num)
+            return {
+                "ok": True,
+                "updated": updated,
+                "submission_count": get_submission_count(round_num),
+            }
         finally:
             conn.close()
 

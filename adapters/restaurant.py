@@ -565,9 +565,16 @@ def _try_live_naver_place_intel(name, origin_lat, origin_lng, clean_area, broad_
         if cache_key in _NAVER_LIVE_CACHE:
             return _NAVER_LIVE_CACHE[cache_key]
 
-    # Progressive query fallback chain so overly narrow area strings never drop real stores!
+    # Progressive query fallback chain so exact dong stores (e.g. 백석동 소원수산)
+    # AND broader district stores (e.g. 일산 포폴로피자) are ALWAYS discovered!
     clean_name_only = re.sub(r"\s*(휴무|마감|영업종료)$", "", (name or "").strip()) or name
-    candidate_queries = [search_query]
+    candidate_queries = []
+    if clean_area and not find_mentioned_hotspot(clean_name_only):
+        q_area = f"{clean_area} {clean_name_only}".strip()
+        if q_area not in candidate_queries:
+            candidate_queries.append(q_area)
+    if search_query not in candidate_queries:
+        candidate_queries.append(search_query)
     if broad_region and f"{broad_region} {clean_name_only}" not in candidate_queries:
         candidate_queries.append(f"{broad_region} {clean_name_only}")
     if clean_name_only not in candidate_queries:
@@ -580,21 +587,34 @@ def _try_live_naver_place_intel(name, origin_lat, origin_lng, clean_area, broad_
             {"where": "nexearch", "query": q_try}
         )
         try:
-            shtml = _http_get_text(surl, user_agent=DESKTOP_UA, timeout=3.2)
+            shtml = _http_get_text(surl, user_agent=DESKTOP_UA, timeout=4.2)
         except Exception:
             _NAVER_CIRCUIT_DOWN_UNTIL = now_ts + 20.0
             return None
 
         shtml_norm = shtml.replace("\\\\u002F", "/").replace("\\u002F", "/")
-        found_pids = list(dict.fromkeys(re.findall(r"entry/place/(\d+)", shtml_norm)))
+        # Extract from Apollo Place objects first (filtering out obvious non-food places like 공방/살롱),
+        # then fallback to entry/place and m.place.naver.com/restaurant links.
+        apollo_items = _parse_apollo_places_from_html(shtml)
+        found_pids = [
+            it["id"]
+            for it in apollo_items
+            if it.get("id") and not _NON_FOOD_CAT_RE.search(it.get("category", "")) and not _NON_FOOD_CAT_RE.search(it.get("name", ""))
+        ]
+        if not found_pids:
+            found_pids = list(dict.fromkeys(re.findall(r"entry/place/(\d+)", shtml_norm)))
         if not found_pids:
             found_pids = list(dict.fromkeys(re.findall(r"place\.naver\.com/restaurant/(\d+)", shtml_norm)))
         if found_pids:
-            pids = found_pids
-            ct_slugs = list(
-                dict.fromkeys(re.findall(r"catchtable\.co\.kr/ct/shop/([A-Za-z0-9_.-]+)", shtml_norm))
-            )
-            ct_slug = ct_slugs[0] if ct_slugs else None
+            for fp in found_pids:
+                if fp not in pids:
+                    pids.append(fp)
+            if not ct_slug:
+                ct_slugs = list(
+                    dict.fromkeys(re.findall(r"catchtable\.co\.kr/ct/shop/([A-Za-z0-9_.-]+)", shtml_norm))
+                )
+                ct_slug = ct_slugs[0] if ct_slugs else None
+            # Stop early as soon as we have at least one direct match for the narrowest query
             break
 
     if not pids:
@@ -602,16 +622,15 @@ def _try_live_naver_place_intel(name, origin_lat, origin_lng, clean_area, broad_
             _NAVER_LIVE_CACHE[cache_key] = None
         return None
 
-    # Check up to 2 candidate branches for multi-branch franchises so if branch #1 is closed at night
-    # while nearby branch #2 (e.g. 24h Burger King) is open, we can prefer the open nearby branch!
-    candidate_pids = pids[:2] if _is_multi_branch_franchise(name) else pids[:1]
+    # Check up to 2 candidate branches so we prefer the closest open nearby branch!
+    candidate_pids = pids[:2]
 
     def _fetch_place_bundle(pid):
         hurl = f"https://m.place.naver.com/restaurant/{pid}/home"
         rurl = f"https://m.place.naver.com/restaurant/{pid}/review/visitor"
         with ThreadPoolExecutor(max_workers=2) as sub_pool:
-            f_home = sub_pool.submit(_http_get_text, hurl, MOBILE_UA, 2.8)
-            f_rev = sub_pool.submit(_http_get_text, rurl, MOBILE_UA, 2.8)
+            f_home = sub_pool.submit(_http_get_text, hurl, MOBILE_UA, 4.0)
+            f_rev = sub_pool.submit(_http_get_text, rurl, MOBILE_UA, 4.0)
             hhtml = f_home.result()
             try:
                 rhtml = f_rev.result()
@@ -1003,3 +1022,292 @@ def lookup_restaurant(
     meta["catchtable_url"] = catchtable_url
     meta["search_query"] = search_query
     return meta
+
+
+_AUTOCOMPLETE_CACHE = {}
+
+_NOISE_SUFFIX_RE = re.compile(
+    r"\s+(?:예약|포장|주차|메뉴|메뉴판|후기|리뷰|웨이팅|가격|영업시간|전화번호|배달|할인|쿠폰|추천|맛집|위치|지도|본점|지점|오픈런).*$"
+)
+_NON_FOOD_CAT_RE = re.compile(
+    r"성형외과|피부과|치과|내과|의원|병원|한의원|약국|학원|부동산|은행|미용실|헤어|살롱|네일|공방|헬스|필라테스|세탁|모텔|호텔|기업|화장품|관공서|학교|유치원|어린이집|마트|편의점|꽃집|플라워|인테리어|교회|성당|사찰|묘지|공원|주차장|주유소|세차|동물병원|운세|사주|점집|철학관|캠핑|용품|이벤트|파티|물류|공장|사무실|철물|인쇄|사진관|스튜디오|노래방|PC방|당구장|골프|스크린|독서실"
+)
+
+
+def _parse_apollo_places_from_html(html):
+    """Extract real Place items from Naver's embedded Apollo GraphQL JSON (catches single-store & small-list matches!)."""
+    out = []
+    seen_ids = set()
+    for m in re.finditer(
+        r'"(?:PlaceListBusinessesItem|RestaurantListSummary|PlaceSummary|PlaceDetailBase):(\d{6,12})":\{',
+        html,
+    ):
+        pid = m.group(1)
+        if pid in seen_ids:
+            continue
+        chunk = html[m.start() : m.start() + 1400]
+        nm = re.search(r'"normalizedName":"([^"]{1,50})"', chunk) or re.search(r'"name":"([^"]{1,60})"', chunk)
+        if not nm:
+            continue
+        raw_name = nm.group(1)
+        clean_name = re.sub(r"<[^>]+>|\\u003[cC][^\\]*\\u003[eE]", "", raw_name)
+        clean_name = re.sub(r"\s+", " ", clean_name).strip()
+        if len(clean_name) < 2:
+            continue
+        cat_m = re.search(r'"category":"([^"]{1,35})"', chunk)
+        addr_m = (
+            re.search(r'"roadAddress":"([^"]{2,70})"', chunk)
+            or re.search(r'"address":"([^"]{2,70})"', chunk)
+            or re.search(r'"fullAddress":"([^"]{2,80})"', chunk)
+        )
+        dist_m = re.search(r'"distance":"([^"]{1,20})"', chunk)
+        seen_ids.add(pid)
+        out.append(
+            {
+                "id": pid,
+                "name": clean_name,
+                "category": cat_m.group(1).strip() if cat_m else "",
+                "address": addr_m.group(1).strip() if addr_m else "",
+                "distance_label": dist_m.group(1).strip() if dist_m else "",
+                "source": "naver_place",
+            }
+        )
+        if len(out) >= 10:
+            break
+    return out
+
+
+def _ac_naver_suggest(query_str):
+    url = "https://ac.search.naver.com/nx/ac?" + urllib.parse.urlencode(
+        {
+            "q": query_str,
+            "con": 1,
+            "frm": "nv",
+            "ans": 2,
+            "r_format": "json",
+            "r_enc": "UTF-8",
+            "r_unicode": 0,
+            "t_koreng": 1,
+            "run": 2,
+            "rev": 4,
+            "q_enc": "UTF-8",
+            "st": 100,
+        }
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": DESKTOP_UA})
+    data = json.loads(urllib.request.urlopen(req, timeout=2.0).read().decode("utf-8"))
+    out = []
+    for grp in data.get("items", []):
+        for row in grp:
+            if row and isinstance(row, list) and row[0]:
+                out.append(str(row[0]).strip())
+    return out
+
+
+def _ac_naver_place_list(query_str):
+    url = "https://search.naver.com/search.naver?" + urllib.parse.urlencode(
+        {"where": "nexearch", "query": query_str}
+    )
+    html = _http_get_text(url, user_agent=DESKTOP_UA, timeout=3.2)
+    results = []
+    seen = set()
+
+    # Pass 1: Embedded Apollo Place JSON (single-place & small-list matches like 소원수산, 이삭토스트, 포폴로피자)
+    for item in _parse_apollo_places_from_html(html):
+        clean_t = item["name"]
+        cat = item["category"]
+        if not clean_t or clean_t in seen:
+            continue
+        if _NON_FOOD_CAT_RE.search(clean_t) or _NON_FOOD_CAT_RE.search(cat):
+            continue
+        seen.add(clean_t)
+        results.append(
+            {
+                "name": clean_t,
+                "category": cat or classify_restaurant_category(clean_t),
+                "address": item.get("address", ""),
+                "distance_label": item.get("distance_label", ""),
+                "source": "naver_place",
+            }
+        )
+
+    # Pass 2: HTML multi-place list cards (strips nested <mark> tags so highlighted matches are never dropped!)
+    raw_titles = re.findall(
+        r'<(?:span|a|div)[^>]*class="(?:TYaxT|YwYLL|place_bluelink|GHAhO|Fc1rA)[^"]*"[^>]*>(.*?)</(?:span|a|div)>',
+        html,
+        flags=re.DOTALL,
+    )
+    cats = re.findall(r'class="(?:KCMnt|lnJFt|YzBgS|DJJvD)[^"]*"[^>]*>([^<]{1,25})<', html)
+    for idx, raw_t in enumerate(raw_titles):
+        clean_t = re.sub(r"<[^>]+>", "", raw_t)
+        clean_t = re.sub(r"\s+", " ", clean_t).strip()
+        if len(clean_t) < 2 or len(clean_t) > 40 or clean_t in seen:
+            continue
+        cat = cats[idx].strip() if idx < len(cats) else ""
+        if _NON_FOOD_CAT_RE.search(clean_t) or _NON_FOOD_CAT_RE.search(cat):
+            continue
+        seen.add(clean_t)
+        results.append(
+            {
+                "name": clean_t,
+                "category": cat or classify_restaurant_category(clean_t),
+                "address": "",
+                "distance_label": "",
+                "source": "naver_place",
+            }
+        )
+        if len(results) >= 8:
+            break
+    return results[:8]
+
+
+def _ac_kakao_places(query_str, origin_lat, origin_lng, max_radius_km):
+    key = os.environ.get("KAKAO_REST_API_KEY", "").strip()
+    if not key:
+        return []
+    params = {
+        "query": query_str,
+        "x": str(origin_lng),
+        "y": str(origin_lat),
+        "category_group_code": "FD6",
+        "radius": str(min(20000, max(500, int(float(max_radius_km or 2.0) * 1000)))),
+        "sort": "distance",
+        "size": 7,
+    }
+    url = "https://dapi.kakao.com/v2/local/search/keyword.json?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"Authorization": f"KakaoAK {key}"})
+    data = json.loads(urllib.request.urlopen(req, timeout=2.2).read().decode("utf-8"))
+    results = []
+    for doc in data.get("documents", []):
+        dist = int(doc["distance"]) if doc.get("distance") else None
+        dist_lbl = (f"{dist}m" if dist < 1000 else f"{dist / 1000:.1f}km") if dist is not None else ""
+        results.append(
+            {
+                "name": doc.get("place_name") or query_str,
+                "category": (doc.get("category_name") or "음식점").split(">")[-1].strip(),
+                "address": doc.get("road_address_name") or doc.get("address_name") or "",
+                "distance_label": dist_lbl,
+                "source": "kakao",
+            }
+        )
+    return results
+
+
+def search_nearby_restaurants(query, origin_lat=None, origin_lng=None, origin_name="", max_radius_km=2.0, limit=8):
+    """Return nearby/matching restaurant suggestions for partial typed names (works with or without API keys)."""
+    q = re.sub(r"\s+", " ", (query or "").strip())[:40]
+    if len(q) < 1:
+        return []
+
+    area = extract_clean_area_keyword(origin_name, origin_lat, origin_lng) if (origin_name or is_valid_coord(origin_lat, origin_lng)) else ""
+    broad = extract_broad_region_keyword(origin_name, origin_lat, origin_lng) if (origin_name or is_valid_coord(origin_lat, origin_lng)) else ""
+    radius_val = float(max_radius_km or 2.0)
+
+    cache_key = (q.lower(), area, broad, round(radius_val, 1))
+    now_ts = time.time()
+    with _CACHE_LOCK:
+        cached = _AUTOCOMPLETE_CACHE.get(cache_key)
+        if cached and now_ts - cached[1] < 600:
+            return cached[0][:limit]
+
+    results = []
+    seen_norm = set()
+
+    def _add(name, category="", address="", distance_label="", source="suggest"):
+        clean_n = re.sub(r"\s+", " ", (name or "").strip())
+        if len(clean_n) < 2 or _NON_FOOD_CAT_RE.search(clean_n) or _NON_FOOD_CAT_RE.search(category):
+            return
+        norm = re.sub(r"\s+", "", clean_n.lower())
+        if norm in seen_norm:
+            return
+        seen_norm.add(norm)
+        results.append(
+            {
+                "name": clean_n,
+                "category": category or classify_restaurant_category(clean_n),
+                "address": address,
+                "distance_label": distance_label,
+                "source": source,
+            }
+        )
+
+    # 1. If Kakao Local API key is configured, it gives exact distance-filtered nearby stores first!
+    if is_valid_coord(origin_lat, origin_lng) and os.environ.get("KAKAO_REST_API_KEY"):
+        try:
+            for item in _ac_kakao_places(q, float(origin_lat), float(origin_lng), radius_val):
+                _add(item["name"], item["category"], item.get("address", ""), item.get("distance_label", ""), "kakao")
+        except Exception:
+            pass
+
+    # 2. Live zero-key parallel lookup: Naver Place (area + broad) + Naver Autocomplete
+    q_low = re.sub(r"\s+", "", q.lower())
+    if len(results) < limit and os.environ.get("DISABLE_LIVE_WEB_LOOKUP") != "1":
+        area_q = f"{area} {q}".strip() if area and area not in q else q
+        broad_q = f"{broad} {q}".strip() if broad and broad not in q else q
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_places_area = pool.submit(_ac_naver_place_list, area_q)
+            f_places_broad = (
+                pool.submit(_ac_naver_place_list, broad_q)
+                if broad_q != area_q
+                else None
+            )
+            f_ac_area = pool.submit(_ac_naver_suggest, area_q)
+            f_ac_broad = pool.submit(_ac_naver_suggest, broad_q if broad_q != area_q else q)
+
+            for fut, fallback_area in ((f_places_area, area), (f_places_broad, broad)):
+                if fut is None:
+                    continue
+                try:
+                    for p in fut.result():
+                        d_lbl = p.get("distance_label") or ""
+                        # Filter out distant places way beyond user's configured radius
+                        km_m = re.match(r"^(\d+(?:\.\d+)?)\s*km$", d_lbl.strip(), re.IGNORECASE)
+                        if km_m and float(km_m.group(1)) > max(radius_val * 1.6, radius_val + 1.5):
+                            continue
+                        _add(
+                            p["name"],
+                            p["category"],
+                            p.get("address") or fallback_area,
+                            d_lbl or f"반경 {radius_val:g}km 부근",
+                            "naver_place",
+                        )
+                except Exception:
+                    pass
+
+            raw_sugs = []
+            for fut in (f_ac_area, f_ac_broad):
+                try:
+                    raw_sugs.extend(fut.result())
+                except Exception:
+                    pass
+
+            for raw_s in raw_sugs:
+                cleaned_s = _NOISE_SUFFIX_RE.sub("", raw_s).strip()
+                # Strip leading area prefix ('식사동 이삭토스트' -> '이삭토스트') so input stays clean
+                for pref in [area, broad]:
+                    if pref and cleaned_s.startswith(pref + " "):
+                        cleaned_s = cleaned_s[len(pref) + 1 :].strip()
+                if not cleaned_s:
+                    continue
+                cand_norm = re.sub(r"\s+", "", cleaned_s.lower())
+                # Guard against Naver AC typo-rewriting unrelated words (e.g. '소원' -> '공원묘지')
+                if q_low not in cand_norm and not (len(q_low) >= 2 and sum(1 for ch in q_low if ch in cand_norm) >= max(2, len(q_low) - 1)):
+                    continue
+                _add(cleaned_s, classify_restaurant_category(cleaned_s), area or broad, "", "naver_ac")
+
+    # 3. Local curated dictionary fuzzy matches (instant fallback & offline support)
+    for k_name, prof in KNOWN_PROFILES.items():
+        if q_low in k_name.lower():
+            _add(k_name, prof["category"], "", "", "preset")
+    for fran in MULTI_BRANCH_FRANCHISES:
+        if q_low in fran.lower() and re.search(r"[가-힣]", fran):
+            _add(fran, classify_restaurant_category(fran), "", "", "preset")
+
+    final = results[:limit]
+    with _CACHE_LOCK:
+        if len(_AUTOCOMPLETE_CACHE) > 256:
+            _AUTOCOMPLETE_CACHE.clear()
+        _AUTOCOMPLETE_CACHE[cache_key] = (final, now_ts)
+    return final
+

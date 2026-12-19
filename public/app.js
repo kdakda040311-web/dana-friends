@@ -20,13 +20,27 @@
 
   let memoryVoterId = "";
   function getVoterId() {
-    let id = safeGetStorage(window.sessionStorage, "dana_voter_id") || memoryVoterId;
+    // Persist in localStorage (backed by server HttpOnly cookie) so refreshing or reopening
+    // on the same phone/browser ALWAYS maps to the same 1 anonymous voter!
+    let id =
+      safeGetStorage(window.localStorage, "dana_voter_id") ||
+      safeGetStorage(window.sessionStorage, "dana_voter_id") ||
+      memoryVoterId;
     if (!id) {
       id = "v_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-      memoryVoterId = id;
-      safeSetStorage(window.sessionStorage, "dana_voter_id", id);
     }
+    memoryVoterId = id;
+    safeSetStorage(window.localStorage, "dana_voter_id", id);
+    safeSetStorage(window.sessionStorage, "dana_voter_id", id);
     return id;
+  }
+
+  function syncVoterIdFromServer(serverId) {
+    if (!serverId) return;
+    app.voterId = serverId;
+    memoryVoterId = serverId;
+    safeSetStorage(window.localStorage, "dana_voter_id", serverId);
+    safeSetStorage(window.sessionStorage, "dana_voter_id", serverId);
   }
 
   function getHostToken() {
@@ -53,10 +67,16 @@
     voterId: getVoterId(),
     state: null,
     draft: {
+      mode: "fortune", // 'fortune' | 'poll'
       expectedCount: null,
       origin: null,
       maxRadiusKm: null,
+      pollOptions: [
+        { restaurant: "", menu: "" },
+        { restaurant: "", menu: "" },
+      ],
     },
+    selectedPollIds: [],
     editingVote: false,
     voteFormHydratedRound: null,
     selectedCandIdx: 0,
@@ -78,6 +98,8 @@
     routeSeq: 0,
     routeAbort: null,
     actionBusy: false,
+    resetConfirmTimer: null,
+    resetArmed: false,
     eventSource: null,
   };
 
@@ -93,9 +115,21 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 2500);
   }
 
+  async function safeParseJson(res) {
+    const text = await res.text();
+    try {
+      return text ? JSON.parse(text) : {};
+    } catch {
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        throw new Error("서버가 깨어나는 중이에요. 5초 후 다시 시도해 주세요!");
+      }
+      throw new Error(`서버 응답 오류 (${res.status})`);
+    }
+  }
+
   async function apiGet(url, signal) {
-    const res = await fetch(url, { cache: "no-store", signal });
-    const data = await res.json();
+    const res = await fetch(url, { cache: "no-store", credentials: "same-origin", signal });
+    const data = await safeParseJson(res);
     if (!res.ok) throw new Error(data.error || "요청 처리에 실패했어요.");
     return data;
   }
@@ -103,10 +137,11 @@
   async function apiPost(url, body = {}) {
     const res = await fetch(url, {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     if (!res.ok) throw new Error(data.error || "요청 처리에 실패했어요.");
     return data;
   }
@@ -126,7 +161,8 @@
       pill.textContent = "테이블 세팅";
       pill.className = "ct-live-badge";
     } else if (state.status === "voting") {
-      pill.textContent = `익명 픽 ${state.submission_count}/${state.expected_count}`;
+      const label = state.mode === "poll" ? "투표 진행" : "익명 픽";
+      pill.textContent = `${label} ${state.submission_count}/${state.expected_count}`;
       pill.className = "ct-live-badge voting";
     } else {
       pill.textContent = "오늘의 픽 확정";
@@ -241,19 +277,218 @@
     }
   }
 
+  // ---- Reusable Nearby Restaurant Autocomplete Attacher (works in BOTH modes!) ----
+  function attachRestaurantAutocomplete(inputEl, dropdownEl, onSelectValue) {
+    if (!inputEl || !dropdownEl || inputEl.dataset.acBound === "1") return;
+    inputEl.dataset.acBound = "1";
+    let timer = null;
+    let seq = 0;
+    let ctrl = null;
+
+    inputEl.addEventListener("input", () => {
+      clearTimeout(timer);
+      const q = inputEl.value.trim();
+      if (q.length < 1) {
+        dropdownEl.classList.add("hidden");
+        return;
+      }
+      const mySeq = ++seq;
+      timer = setTimeout(async () => {
+        if (ctrl) ctrl.abort();
+        ctrl = new AbortController();
+        try {
+          const origin =
+            (app.state && app.state.status === "voting" && app.state.origin_lat != null)
+              ? {
+                  lat: app.state.origin_lat,
+                  lng: app.state.origin_lng,
+                  name: app.state.origin_name || "",
+                  radius: app.state.max_radius_km || 2.0,
+                }
+              : {
+                  lat: app.draft.origin ? app.draft.origin.lat : "",
+                  lng: app.draft.origin ? app.draft.origin.lng : "",
+                  name: app.draft.origin ? app.draft.origin.name : "",
+                  radius: app.draft.maxRadiusKm || 2.0,
+                };
+
+          const params = new URLSearchParams({ q, radius_km: String(origin.radius || 2.0) });
+          if (origin.lat !== "" && origin.lng !== "") {
+            params.set("lat", String(origin.lat));
+            params.set("lng", String(origin.lng));
+          }
+          if (origin.name) params.set("origin_name", origin.name);
+
+          const data = await apiGet(`/api/restaurants/search?${params.toString()}`, ctrl.signal);
+          if (mySeq !== seq) return;
+          const items = data.results || [];
+          if (!items.length) {
+            dropdownEl.classList.add("hidden");
+            return;
+          }
+          dropdownEl.innerHTML = items
+            .map(
+              (it, idx) => `
+              <button type="button" class="ct-ac-item" data-idx="${idx}">
+                <div>
+                  <div class="ct-ac-name">${escapeHtml(it.name)}</div>
+                  <div class="ct-ac-meta">${escapeHtml(it.category || "음식점")}${it.address ? ` · ${escapeHtml(it.address)}` : ""}</div>
+                </div>
+                ${it.distance_label ? `<span class="ct-ac-dist">${escapeHtml(it.distance_label)}</span>` : ""}
+              </button>`
+            )
+            .join("");
+
+          dropdownEl.querySelectorAll(".ct-ac-item").forEach((btn) => {
+            btn.addEventListener("mousedown", (ev) => {
+              // mousedown fires before blur so selection never gets lost
+              ev.preventDefault();
+              const chosen = items[Number(btn.dataset.idx)];
+              if (!chosen) return;
+              inputEl.value = chosen.name;
+              dropdownEl.classList.add("hidden");
+              if (onSelectValue) onSelectValue(chosen.name);
+            });
+          });
+          dropdownEl.classList.remove("hidden");
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          dropdownEl.classList.add("hidden");
+        }
+      }, 220);
+    });
+
+    inputEl.addEventListener("blur", () => {
+      setTimeout(() => dropdownEl.classList.add("hidden"), 150);
+    });
+  }
+
+  // ---- Poll Setup Options Renderer (2~5 options in Setup when mode === 'poll') ----
+  function renderPollSetupOptions() {
+    const listEl = $("poll-setup-list");
+    listEl.innerHTML = "";
+    const opts = app.draft.pollOptions;
+
+    opts.forEach((opt, idx) => {
+      const box = document.createElement("div");
+      box.className = "ct-pick-box";
+      const canRemove = opts.length > 2;
+      box.innerHTML = `
+        <div class="ct-pick-header">
+          <span class="ct-pick-badge ${idx === 0 ? "" : "dark"}">후보 0${idx + 1}</span>
+          ${canRemove ? `<button type="button" class="ct-pick-remove" data-rm="${idx}">삭제</button>` : `<span class="ct-pick-req">필수</span>`}
+        </div>
+        <div class="ct-field-group">
+          <div class="ct-ac-wrap">
+            <input
+              type="text"
+              class="ct-input poll-opt-rest"
+              data-idx="${idx}"
+              value="${escapeHtml(opt.restaurant)}"
+              placeholder="식당명 검색 또는 직접 입력"
+              maxlength="50"
+              autocomplete="off"
+            />
+            <div class="ct-ac-dropdown hidden"></div>
+          </div>
+          <input
+            type="text"
+            class="ct-input poll-opt-menu"
+            data-idx="${idx}"
+            value="${escapeHtml(opt.menu)}"
+            placeholder="대표/추천 메뉴 (선택)"
+            maxlength="50"
+          />
+        </div>
+      `;
+
+      const restInput = box.querySelector(".poll-opt-rest");
+      const menuInput = box.querySelector(".poll-opt-menu");
+      const acDrop = box.querySelector(".ct-ac-dropdown");
+
+      restInput.addEventListener("input", () => {
+        app.draft.pollOptions[idx].restaurant = restInput.value;
+        syncSetupReadyState();
+      });
+      menuInput.addEventListener("input", () => {
+        app.draft.pollOptions[idx].menu = menuInput.value;
+      });
+      attachRestaurantAutocomplete(restInput, acDrop, (pickedName) => {
+        app.draft.pollOptions[idx].restaurant = pickedName;
+        syncSetupReadyState();
+      });
+
+      const rmBtn = box.querySelector("[data-rm]");
+      if (rmBtn) {
+        rmBtn.addEventListener("click", () => {
+          app.draft.pollOptions.splice(idx, 1);
+          renderPollSetupOptions();
+          syncSetupReadyState();
+        });
+      }
+
+      listEl.appendChild(box);
+    });
+
+    const addBtn = $("btn-add-poll-opt");
+    if (opts.length >= 5) {
+      addBtn.classList.add("hidden");
+    } else {
+      addBtn.classList.remove("hidden");
+      addBtn.textContent = `+ 투표 후보 추가하기 (${opts.length}/5개 · 최대 5개)`;
+    }
+    syncSetupReadyState();
+  }
+
+  function syncSetupReadyState() {
+    const { mode, expectedCount, origin, maxRadiusKm, pollOptions } = app.draft;
+    const validPollOpts = (pollOptions || []).filter((o) => (o.restaurant || "").trim().length > 0);
+    const pollTag = $("poll-opt-count-tag");
+    if (pollTag) pollTag.textContent = `${validPollOpts.length}/5개`;
+
+    const pollReady = mode !== "poll" || validPollOpts.length >= 2;
+    const ready = Boolean(expectedCount && origin && maxRadiusKm && pollReady);
+    $("btn-start-session").disabled = !ready;
+
+    if (mode === "poll" && expectedCount && origin && maxRadiusKm && !pollReady) {
+      $("setup-hint").textContent = "투표 모드에서는 후보 식당을 최소 2개 이상 입력해 주세요.";
+    } else if (ready) {
+      $("setup-hint").textContent =
+        mode === "poll"
+          ? `${origin.name} · 반경 ${maxRadiusKm}km · 후보 ${validPollOpts.length}개로 투표 모드 시작!`
+          : `${origin.name} · 반경 ${maxRadiusKm}km · ${expectedCount}명 포츈쿠키 모드 준비 완료!`;
+    } else {
+      $("setup-hint").textContent = "인원, 출발 위치, 이동 반경을 모두 선택해 주세요.";
+    }
+  }
+
   function clearSetupDraft() {
+    app.draft.mode = "fortune";
     app.draft.expectedCount = null;
     app.draft.origin = null;
     app.draft.maxRadiusKm = null;
+    app.draft.pollOptions = [
+      { restaurant: "", menu: "" },
+      { restaurant: "", menu: "" },
+    ];
     $("location-search-input").value = "";
     $("location-results").classList.add("hidden");
     $("setup-pin-map-wrap").classList.add("hidden");
     $("radius-slider").value = "1.5";
+    renderPollSetupOptions();
     syncSetupUI();
   }
 
   function syncSetupUI() {
-    const { expectedCount, origin, maxRadiusKm } = app.draft;
+    const { mode, expectedCount, origin, maxRadiusKm } = app.draft;
+
+    document.querySelectorAll("#setup-mode-picker .ct-mode-card").forEach((btn) => {
+      const isAct = btn.dataset.mode === mode;
+      btn.classList.toggle("active", isAct);
+      const chk = btn.querySelector(".ct-mode-check");
+      if (chk) chk.textContent = isAct ? "선택됨" : "선택";
+    });
+    $("poll-setup-card").classList.toggle("hidden", mode !== "poll");
 
     const countDisp = $("setup-count-display");
     if (expectedCount) {
@@ -295,11 +530,7 @@
       btn.classList.toggle("active", Number(btn.dataset.radius) === Number(maxRadiusKm));
     });
 
-    const ready = Boolean(expectedCount && origin && maxRadiusKm);
-    $("btn-start-session").disabled = !ready;
-    $("setup-hint").textContent = ready
-      ? `${origin.name} · 반경 ${maxRadiusKm}km · ${expectedCount}명 테이블 준비 완료!`
-      : "인원, 출발 위치, 이동 반경을 모두 선택해 주세요.";
+    syncSetupReadyState();
   }
 
   async function resolveLocationQuery(keyword, silent = false) {
@@ -370,8 +601,11 @@
     }
 
     const mySub = state.my_submission;
+    const isPoll = state.mode === "poll";
+
     if (mySub && !app.editingVote) {
       $("vote-form-card").classList.add("hidden");
+      $("poll-vote-card").classList.add("hidden");
       $("vote-submitted-card").classList.remove("hidden");
       const preview = $("my-submitted-preview");
       preview.innerHTML = mySub.choices
@@ -383,10 +617,71 @@
           </div>`
         )
         .join("");
+    } else if (isPoll) {
+      $("vote-form-card").classList.add("hidden");
+      $("vote-submitted-card").classList.add("hidden");
+      $("poll-vote-card").classList.remove("hidden");
+
+      if (mySub && app.editingVote && app.voteFormHydratedRound !== state.round_num) {
+        app.selectedPollIds = mySub.choices
+          .map((c) => c.option_id)
+          .filter(Boolean)
+          .slice(0, 2);
+        app.voteFormHydratedRound = state.round_num;
+      }
+
+      const isFull = !mySub && state.submission_count >= state.expected_count;
+      const container = $("poll-options-container");
+      container.innerHTML = "";
+      (state.poll_options || []).forEach((opt, idx) => {
+        const selected = app.selectedPollIds.includes(opt.id);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ct-poll-choice-btn" + (selected ? " selected" : "");
+        btn.disabled = isFull;
+        btn.innerHTML = `
+          <div class="ct-poll-choice-left">
+            <span class="ct-poll-num">${idx + 1}</span>
+            <div>
+              <div class="ct-poll-rest">${escapeHtml(opt.restaurant)}</div>
+              <div class="ct-poll-menu">${escapeHtml(opt.menu || "메뉴 현장 선택")}</div>
+            </div>
+          </div>
+          <span class="ct-poll-check-circle">${selected ? "✓" : ""}</span>
+        `;
+        btn.addEventListener("click", () => {
+          if (isFull) return;
+          const pos = app.selectedPollIds.indexOf(opt.id);
+          if (pos >= 0) {
+            app.selectedPollIds.splice(pos, 1);
+          } else {
+            if (app.selectedPollIds.length >= 2) {
+              showToast("최대 2개까지 선택할 수 있어요! 하나를 해제한 뒤 골라주세요.");
+              return;
+            }
+            app.selectedPollIds.push(opt.id);
+          }
+          renderVotingView(app.state);
+        });
+        container.appendChild(btn);
+      });
+
+      $("poll-pick-counter").textContent = `${app.selectedPollIds.length}/2 선택`;
+      const pollSubBtn = $("btn-submit-poll");
+      pollSubBtn.disabled = isFull || app.selectedPollIds.length === 0;
+      pollSubBtn.textContent = isFull
+        ? `정원 ${state.expected_count}명이 모두 투표를 완료했어요`
+        : (mySub ? "수정한 투표 저장하기" : "익명으로 투표 제출하기");
     } else {
+      $("poll-vote-card").classList.add("hidden");
       $("vote-form-card").classList.remove("hidden");
       $("vote-submitted-card").classList.add("hidden");
-      $("btn-submit-vote").textContent = mySub ? "수정한 픽 저장하기" : "익명으로 픽 제출하기";
+      const isFull = !mySub && state.submission_count >= state.expected_count;
+      const submitBtn = $("btn-submit-vote");
+      submitBtn.disabled = isFull;
+      submitBtn.textContent = isFull
+        ? `정원 ${state.expected_count}명이 모두 제출을 완료했어요`
+        : (mySub ? "수정한 픽 저장하기" : "익명으로 픽 제출하기");
       if (mySub && app.editingVote && app.voteFormHydratedRound !== state.round_num) {
         hydrateVoteFormFromSubmission(mySub);
         app.voteFormHydratedRound = state.round_num;
@@ -397,14 +692,15 @@
 
     const closeBtn = $("btn-close-vote");
     const closeLabel = $("close-vote-label");
+    const actionWord = isPoll ? "최종 투표 결과 보기" : "포츈쿠키 열기";
     if (state.submission_count === 0) {
       closeLabel.textContent = "제출된 픽 대기 중 (1명 이상 필요)";
       closeBtn.disabled = true;
     } else if (state.submission_count >= state.expected_count) {
-      closeLabel.textContent = `전원 제출 완료! 포츈쿠키로 결과 열기 (${state.submission_count}명)`;
+      closeLabel.textContent = `전원 제출 완료! ${actionWord} (${state.submission_count}명)`;
       closeBtn.disabled = false;
     } else {
-      closeLabel.textContent = `지금 마감하고 포츈쿠키 열기 (${state.submission_count}/${state.expected_count}명)`;
+      closeLabel.textContent = `지금 마감하고 ${actionWord} (${state.submission_count}/${state.expected_count}명)`;
       closeBtn.disabled = false;
     }
   }
@@ -1046,6 +1342,7 @@
     if (prevRound !== null && prevRound !== state.round_num) {
       app.editingVote = false;
       app.voteFormHydratedRound = null;
+      app.selectedPollIds = [];
       app.selectedCandIdx = 0;
       app.selectedRouteMode = null;
       app.routeOriginOverride = null;
@@ -1073,6 +1370,7 @@
       renderResultView(state);
       const shouldReveal =
         prevStatus === "voting" &&
+        state.mode !== "poll" &&
         app.lastRoundRevealed !== state.round_num &&
         state.result &&
         !state.result.all_closed &&
@@ -1092,6 +1390,7 @@
         host_token: getHostToken(),
       });
       const state = await apiGet(`/api/state?${qs.toString()}`);
+      if (state.voter_id) syncVoterIdFromServer(state.voter_id);
       renderState(state, opts);
     } catch (e) {
       console.error(e);
@@ -1104,6 +1403,9 @@
     }
     const es = new EventSource("/api/events");
     app.eventSource = es;
+    es.onopen = () => {
+      refreshState();
+    };
     es.addEventListener("state", (ev) => {
       try {
         const data = JSON.parse(ev.data);
@@ -1165,8 +1467,31 @@
       }
     });
 
-    async function triggerReset() {
+    function disarmResetButton() {
+      app.resetArmed = false;
+      clearTimeout(app.resetConfirmTimer);
+      const topBtn = $("btn-reset");
+      if (topBtn) topBtn.textContent = "리셋";
+    }
+
+    async function triggerReset(skipGuard = false) {
       if (app.actionBusy) return;
+      // Prevent accidental 1-tap wipe while friends have active votes in progress!
+      if (
+        !skipGuard &&
+        app.state &&
+        app.state.status === "voting" &&
+        app.state.submission_count > 0 &&
+        !app.resetArmed
+      ) {
+        app.resetArmed = true;
+        $("btn-reset").textContent = "초기화 확인";
+        showToast("투표가 진행 중이에요! 초기화하려면 리셋을 한 번 더 눌러주세요.");
+        clearTimeout(app.resetConfirmTimer);
+        app.resetConfirmTimer = setTimeout(disarmResetButton, 3500);
+        return;
+      }
+      disarmResetButton();
       app.actionBusy = true;
       try {
         closeFortuneCookieOverlay();
@@ -1176,6 +1501,7 @@
         app.selectedRouteMode = null;
         app.editingVote = false;
         app.voteFormHydratedRound = null;
+        app.selectedPollIds = [];
         const state = await apiPost("/api/reset");
         clearSetupDraft();
         resetChoiceSlotsUI();
@@ -1187,8 +1513,34 @@
         app.actionBusy = false;
       }
     }
-    $("btn-reset").addEventListener("click", triggerReset);
-    $("btn-reset-bottom").addEventListener("click", triggerReset);
+    $("btn-reset").addEventListener("click", () => triggerReset(false));
+    $("btn-reset-bottom").addEventListener("click", () => triggerReset(true));
+
+    // Mode Picker (Fortune Cookie vs Poll Mode)
+    document.querySelectorAll("#setup-mode-picker .ct-mode-card").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        app.draft.mode = btn.dataset.mode === "poll" ? "poll" : "fortune";
+        if (app.draft.mode === "poll" && app.draft.pollOptions.length < 2) {
+          app.draft.pollOptions = [{ restaurant: "", menu: "" }, { restaurant: "", menu: "" }];
+        }
+        renderPollSetupOptions();
+        syncSetupUI();
+      });
+    });
+
+    $("btn-add-poll-opt").addEventListener("click", () => {
+      if (app.draft.pollOptions.length >= 5) return;
+      app.draft.pollOptions.push({ restaurant: "", menu: "" });
+      renderPollSetupOptions();
+      const inputs = document.querySelectorAll("#poll-setup-list .poll-opt-rest");
+      if (inputs.length) inputs[inputs.length - 1].focus();
+    });
+
+    // Attach nearby restaurant autocomplete to Fortune Cookie Mode inputs (PICK 1~3)
+    document.querySelectorAll(".ct-rest-ac-input").forEach((inp) => {
+      const drop = inp.parentElement && inp.parentElement.querySelector(".ct-ac-dropdown");
+      attachRestaurantAutocomplete(inp, drop);
+    });
 
     // Headcount controls
     $("btn-count-minus").addEventListener("click", () => {
@@ -1327,27 +1679,70 @@
       if (!app.draft.origin && locInput.value.trim()) {
         await resolveLocationQuery(locInput.value.trim(), true);
       }
-      const { expectedCount, origin, maxRadiusKm } = app.draft;
+      const { mode, expectedCount, origin, maxRadiusKm, pollOptions } = app.draft;
       if (!expectedCount || !origin || !maxRadiusKm) return;
+
+      const payload = {
+        mode,
+        expected_count: expectedCount,
+        origin_name: origin.name,
+        origin_lat: origin.lat,
+        origin_lng: origin.lng,
+        max_radius_km: maxRadiusKm,
+        max_choices: mode === "poll" ? 2 : 3,
+      };
+      if (mode === "poll") {
+        payload.poll_options = pollOptions
+          .filter((o) => (o.restaurant || "").trim().length > 0)
+          .map((o) => ({ restaurant: o.restaurant.trim(), menu: (o.menu || "").trim() }));
+        if (payload.poll_options.length < 2) {
+          showToast("투표 모드에서는 후보 식당을 최소 2개 이상 입력해 주세요.");
+          return;
+        }
+      }
 
       app.actionBusy = true;
       const btn = $("btn-start-session");
       btn.disabled = true;
       try {
-        const res = await apiPost("/api/start", {
-          expected_count: expectedCount,
-          origin_name: origin.name,
-          origin_lat: origin.lat,
-          origin_lng: origin.lng,
-          max_radius_km: maxRadiusKm,
-          max_choices: 3,
-        });
+        const res = await apiPost("/api/start", payload);
         if (res.host_token) setHostToken(res.host_token);
+        app.selectedPollIds = [];
         renderState(res);
-        showToast("익명 테이블 픽이 시작되었어요!");
+        showToast(
+          mode === "poll"
+            ? "투표 모드가 시작되었어요! 후보 중 최대 2개를 골라주세요."
+            : "포츈쿠키 모드가 시작되었어요! 익명으로 픽을 입력해 주세요."
+        );
       } catch (e) {
         showToast(e.message);
         syncSetupUI();
+      } finally {
+        app.actionBusy = false;
+      }
+    });
+
+    // Poll Mode Submit Button (1~2 choices from host options)
+    $("btn-submit-poll").addEventListener("click", async () => {
+      if (app.actionBusy) return;
+      if (!app.selectedPollIds.length) {
+        showToast("가고 싶은 후보를 최소 1개(최대 2개) 선택해 주세요.");
+        return;
+      }
+      app.actionBusy = true;
+      $("btn-submit-poll").disabled = true;
+      try {
+        await apiPost("/api/vote", {
+          voter_id: app.voterId,
+          selected_option_ids: app.selectedPollIds.slice(0, 2),
+        });
+        app.editingVote = false;
+        app.voteFormHydratedRound = null;
+        showToast("익명 투표가 접수되었어요!");
+        await refreshState();
+      } catch (err) {
+        showToast(err.message);
+        if (app.state && app.state.status === "voting") renderVotingView(app.state);
       } finally {
         app.actionBusy = false;
       }
@@ -1456,6 +1851,7 @@
         renderState(res);
       } catch (err) {
         showToast(err.message);
+        if (app.state && app.state.status === "voting") renderVotingView(app.state);
       } finally {
         app.actionBusy = false;
       }
