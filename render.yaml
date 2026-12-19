@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: dana-and-friends
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 server.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: TZ
+        value: Asia/Seoul
+      - key: PYTHON_VERSION
+        value: "3.11.8"

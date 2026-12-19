@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>단아와 친구들 · 오늘의 다이닝 픽</title>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css"
+  />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="ct-app">
+    <!-- CatchTable Editorial Top Navigation -->
+    <header class="ct-header">
+      <div class="ct-brand">
+        <div class="ct-logo-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2.4" />
+            <circle cx="12" cy="12" r="3" fill="currentColor" />
+          </svg>
+        </div>
+        <div class="ct-brand-text">
+          <span class="ct-brand-name">단아와 친구들</span>
+          <span id="status-pill" class="ct-live-badge">테이블 세팅</span>
+        </div>
+      </div>
+
+      <div class="ct-header-actions">
+        <button id="btn-share-url" class="ct-ghost-pill" type="button" title="링크 복사">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+          </svg>
+          <span>공유</span>
+        </button>
+        <button id="btn-reset" class="ct-reset-pill" type="button" title="전체 초기화">
+          리셋
+        </button>
+      </div>
+    </header>
+
+    <main class="ct-main">
+      <!-- ==================== VIEW 1: SETUP (CatchTable Curated Setup) ==================== -->
+      <section id="view-setup" class="ct-view hidden">
+        <!-- Dark Editorial Banner -->
+        <div class="ct-editorial-hero">
+          <div class="ct-hero-eyebrow">DANA &amp; FRIENDS · DINING TABLE</div>
+          <h1 class="ct-hero-title">눈치 보지 말고,<br />오늘 갈 곳 딱 정해요</h1>
+          <p class="ct-hero-desc">인원·위치·반경만 세팅하고 시작하면 각자 익명으로 3곳까지 픽할 수 있어요.</p>
+        </div>
+
+        <!-- Step 01: Headcount -->
+        <div class="ct-card">
+          <div class="ct-card-head">
+            <div>
+              <span class="ct-step-num">STEP 01</span>
+              <h2 class="ct-card-title">몇 명이서 만나나요?</h2>
+            </div>
+            <div class="ct-guest-counter">
+              <button id="btn-count-minus" class="ct-circle-btn" type="button" aria-label="인원 줄이기">−</button>
+              <span id="setup-count-display" class="ct-counter-val empty">미선택</span>
+              <button id="btn-count-plus" class="ct-circle-btn" type="button" aria-label="인원 늘리기">+</button>
+            </div>
+          </div>
+
+          <div class="ct-chip-row" id="count-chips">
+            <button type="button" class="ct-chip" data-count="2">2명</button>
+            <button type="button" class="ct-chip" data-count="3">3명</button>
+            <button type="button" class="ct-chip" data-count="4">4명</button>
+            <button type="button" class="ct-chip" data-count="5">5명</button>
+            <button type="button" class="ct-chip" data-count="6">6명</button>
+            <button type="button" class="ct-chip" data-count="8">8명</button>
+          </div>
+        </div>
+
+        <!-- Step 02: Location -->
+        <div class="ct-card">
+          <div class="ct-card-head">
+            <div>
+              <span class="ct-step-num">STEP 02</span>
+              <h2 class="ct-card-title">지금 어디에 있나요?</h2>
+            </div>
+          </div>
+
+          <button id="btn-gps-detect" class="ct-gps-bar" type="button">
+            <span class="ct-gps-pulse" aria-hidden="true"></span>
+            <span id="gps-btn-text">현재 위치로 자동 설정하기</span>
+            <svg class="ct-gps-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path d="M9 18l6-6-6-6" />
+            </svg>
+          </button>
+
+          <div id="selected-location-pill" class="ct-selected-loc hidden">
+            <div class="ct-selected-loc-left">
+              <span class="ct-loc-badge">출발</span>
+              <span id="selected-loc-name" class="ct-selected-loc-name"></span>
+            </div>
+            <button id="btn-clear-location" class="ct-loc-clear" type="button" aria-label="위치 해제">변경</button>
+          </div>
+
+          <!-- Interactive Pinpoint Fine-Tuner Map -->
+          <div id="setup-pin-map-wrap" class="ct-pin-picker-wrap hidden">
+            <div id="setup-pin-map" class="ct-pin-map"></div>
+            <div class="ct-pin-guide">지도를 탭하거나 핀을 드래그해 내 정확한 건물·아파트 위치로 맞출 수 있어요</div>
+          </div>
+
+          <div class="ct-search-wrap">
+            <div class="ct-search-box">
+              <svg class="ct-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <circle cx="11" cy="11" r="7" />
+                <line x1="16.5" y1="16.5" x2="21" y2="21" />
+              </svg>
+              <input
+                id="location-search-input"
+                class="ct-search-input"
+                type="text"
+                placeholder="역 이름·동네 검색 (예: 강남역, 백석역, 성수)"
+                autocomplete="off"
+              />
+            </div>
+            <div id="location-results" class="ct-dropdown hidden"></div>
+          </div>
+
+          <div class="ct-sub-caption">인기 모임 지역</div>
+          <div class="ct-chip-row" id="preset-location-chips">
+            <button type="button" class="ct-chip" data-loc="강남역">강남역</button>
+            <button type="button" class="ct-chip" data-loc="성수역">성수역</button>
+            <button type="button" class="ct-chip" data-loc="홍대입구역">홍대입구</button>
+            <button type="button" class="ct-chip" data-loc="일산 백석동">일산 백석</button>
+            <button type="button" class="ct-chip" data-loc="잠실역">잠실역</button>
+            <button type="button" class="ct-chip" data-loc="여의도역">여의도역</button>
+          </div>
+          <div id="selected-loc-coords" class="ct-card-footnote">거리 비교 및 대중교통·도보 최적 루트 출발지로 반영됩니다.</div>
+        </div>
+
+        <!-- Step 03: Max Radius -->
+        <div class="ct-card">
+          <div class="ct-card-head">
+            <div>
+              <span class="ct-step-num">STEP 03</span>
+              <h2 class="ct-card-title">주변 몇 km까지 갈까요?</h2>
+            </div>
+            <span id="setup-radius-display" class="ct-accent-tag empty">미선택</span>
+          </div>
+
+          <div class="ct-chip-row" id="radius-chips">
+            <button type="button" class="ct-chip" data-radius="0.5">0.5km</button>
+            <button type="button" class="ct-chip" data-radius="1">1km</button>
+            <button type="button" class="ct-chip" data-radius="1.5">1.5km</button>
+            <button type="button" class="ct-chip" data-radius="2">2km</button>
+            <button type="button" class="ct-chip" data-radius="3">3km</button>
+            <button type="button" class="ct-chip" data-radius="5">5km</button>
+          </div>
+
+          <div class="ct-slider-box">
+            <input
+              id="radius-slider"
+              class="ct-range"
+              type="range"
+              min="0.3"
+              max="10"
+              step="0.1"
+              value="1.5"
+              aria-label="탐색 반경 조절"
+            />
+            <div class="ct-slider-scale">
+              <span>도보권 0.3km</span>
+              <span>3km</span>
+              <span>차량·환승 10km</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="ct-cta-area">
+          <button id="btn-start-session" class="ct-btn-scarlet" type="button" disabled>
+            시작~
+          </button>
+          <p id="setup-hint" class="ct-cta-hint">인원, 출발 위치, 이동 반경을 모두 선택해 주세요.</p>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 2: ANONYMOUS VOTING ==================== -->
+      <section id="view-voting" class="ct-view hidden">
+        <!-- Dark VIP Dining Status Card -->
+        <div class="ct-live-board">
+          <div class="ct-live-top">
+            <div>
+              <div class="ct-live-eyebrow">BLIND MENU PICK</div>
+              <div class="ct-live-place">
+                <span id="voting-origin">-</span> · 반경 <span id="voting-radius">-</span>km
+              </div>
+            </div>
+            <div class="ct-live-count-box">
+              <span id="voting-submitted-num" class="ct-live-big">0</span>
+              <span class="ct-live-total">/ <span id="voting-expected-num">4</span>명</span>
+            </div>
+          </div>
+
+          <div class="ct-live-track">
+            <div id="voting-progress-fill" class="ct-live-fill" style="width: 0%"></div>
+          </div>
+
+          <div class="ct-live-bottom">
+            <div id="voter-dots" class="ct-avatar-dots"></div>
+            <span class="ct-privacy-lock">마감 전 완전 익명 보장</span>
+          </div>
+        </div>
+
+        <!-- Anonymous Ballot Form (Up to 3 Picks) -->
+        <div id="vote-form-card" class="ct-card">
+          <div class="ct-card-head">
+            <div>
+              <span class="ct-step-num">MY WISHLIST</span>
+              <h2 class="ct-card-title">가고 싶은 식당 &amp; 메뉴 픽</h2>
+            </div>
+            <span class="ct-outline-tag">최대 3곳</span>
+          </div>
+
+          <form id="vote-form" novalidate>
+            <!-- Pick 01 -->
+            <div class="ct-pick-box" data-slot="1">
+              <div class="ct-pick-header">
+                <span class="ct-pick-badge">PICK 01</span>
+                <span class="ct-pick-req">필수</span>
+              </div>
+              <div class="ct-field-group">
+                <input
+                  id="input-restaurant-1"
+                  class="ct-input"
+                  type="text"
+                  placeholder="식당명 (예: 윤냉삼, 웨스턴돔 윤냉삼, 아비꼬)"
+                  maxlength="50"
+                  required
+                />
+                <input
+                  id="input-menu-1"
+                  class="ct-input"
+                  type="text"
+                  placeholder="먹고 싶은 메뉴 (예: 허브치킨카레, 와퍼)"
+                  maxlength="50"
+                />
+              </div>
+            </div>
+
+            <!-- Pick 02 -->
+            <div id="choice-block-2" class="ct-pick-box hidden" data-slot="2">
+              <div class="ct-pick-header">
+                <span class="ct-pick-badge dark">PICK 02</span>
+                <button id="btn-remove-slot2" class="ct-pick-remove" type="button">삭제</button>
+              </div>
+              <div class="ct-field-group">
+                <input
+                  id="input-restaurant-2"
+                  class="ct-input"
+                  type="text"
+                  placeholder="두 번째 후보 식당명"
+                  maxlength="50"
+                />
+                <input
+                  id="input-menu-2"
+                  class="ct-input"
+                  type="text"
+                  placeholder="먹고 싶은 메뉴 (선택)"
+                  maxlength="50"
+                />
+              </div>
+            </div>
+
+            <!-- Pick 03 -->
+            <div id="choice-block-3" class="ct-pick-box hidden" data-slot="3">
+              <div class="ct-pick-header">
+                <span class="ct-pick-badge dark">PICK 03</span>
+                <button id="btn-remove-slot3" class="ct-pick-remove" type="button">삭제</button>
+              </div>
+              <div class="ct-field-group">
+                <input
+                  id="input-restaurant-3"
+                  class="ct-input"
+                  type="text"
+                  placeholder="세 번째 후보 식당명"
+                  maxlength="50"
+                />
+                <input
+                  id="input-menu-3"
+                  class="ct-input"
+                  type="text"
+                  placeholder="먹고 싶은 메뉴 (선택)"
+                  maxlength="50"
+                />
+              </div>
+            </div>
+
+            <div id="add-slot-wrap">
+              <button id="btn-add-slot" class="ct-add-pick-btn" type="button">
+                <span id="add-slot-label">+ 후보 식당 추가하기 (1/3곳 · 최대 3곳)</span>
+              </button>
+            </div>
+
+            <button id="btn-submit-vote" class="ct-btn-scarlet" type="submit">
+              익명으로 픽 제출하기
+            </button>
+          </form>
+        </div>
+
+        <!-- Submitted Confirmation State -->
+        <div id="vote-submitted-card" class="ct-card ct-submitted-box hidden">
+          <div class="ct-check-seal" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          </div>
+          <h3 class="ct-submitted-title">익명 픽이 접수되었어요</h3>
+          <p class="ct-submitted-desc">모든 친구의 선택이 모이면 포츈쿠키로 오늘의 식당이 공개됩니다.</p>
+          <div id="my-submitted-preview" class="ct-my-picks"></div>
+          <button id="btn-edit-my-vote" class="ct-btn-outline" type="button">
+            마감 전 내 픽 수정하기
+          </button>
+        </div>
+
+        <!-- Host Close Bar -->
+        <div class="ct-card ct-close-card">
+          <div class="ct-close-info">
+            <div class="ct-close-title">투표 마감 &amp; 포츈쿠키 결과 오픈</div>
+            <div class="ct-close-sub">동점 시 영업 여부·반경·웨이팅·거리를 반영해 최적의 1곳을 선정합니다.</div>
+          </div>
+          <button id="btn-close-vote" class="ct-btn-obsidian" type="button">
+            <span id="close-vote-label">투표 마감하고 포츈쿠키 열기</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 3: RESULT (CatchTable Dining Pass & Route) ==================== -->
+      <section id="view-result" class="ct-view hidden">
+        <!-- All-Closed / Zero-Visitable Alert Card (Prevents sending users to closed shops!) -->
+        <div id="all-closed-card" class="ct-all-closed-card hidden">
+          <span class="ct-closed-eyebrow">ALL CANDIDATES CLOSED</span>
+          <h2 class="ct-closed-title">지금 바로 갈 수 있는<br />영업 중 식당이 없어요</h2>
+          <p id="all-closed-summary" class="ct-closed-desc"></p>
+          <button id="btn-revote-closed" class="ct-btn-scarlet" type="button">
+            지금 영업 중인 식당으로 재투표하기
+          </button>
+        </div>
+
+        <!-- Replay Fortune Cookie Bar -->
+        <div id="fortune-replay-bar" class="ct-fortune-replay-bar">
+          <div class="ct-replay-left">
+            <span class="ct-cookie-mini" aria-hidden="true">🥠</span>
+            <span>오늘의 운명의 식당이 도착했어요!</span>
+          </div>
+          <button id="btn-replay-cookie" class="ct-replay-btn" type="button">포츈쿠키 다시 열기</button>
+        </div>
+
+        <!-- CatchTable Dining Pass Ticket Card -->
+        <article id="winner-ticket-card" class="ct-ticket-card">
+          <div class="ct-ticket-top">
+            <div class="ct-ticket-badges">
+              <span id="winner-rank-badge" class="ct-badge-scarlet">TODAY'S PICK · 1위</span>
+              <span id="winner-votes-badge" class="ct-badge-dark">0표</span>
+            </div>
+            <h2 id="winner-name" class="ct-winner-name">식당명</h2>
+            <p id="winner-meta-line" class="ct-winner-meta">카테고리 · 주소</p>
+            <div id="winner-menus" class="ct-menu-list"></div>
+          </div>
+
+          <!-- Perforated Ticket Divider -->
+          <div class="ct-ticket-perf" aria-hidden="true">
+            <span class="ct-notch left"></span>
+            <span class="ct-perf-line"></span>
+            <span class="ct-notch right"></span>
+          </div>
+
+          <!-- 3-Column Dining Specs -->
+          <div class="ct-specs-grid">
+            <div class="ct-spec-col">
+              <span class="ct-spec-label">영업 상태</span>
+              <strong id="metric-open" class="ct-spec-val">-</strong>
+            </div>
+            <div class="ct-spec-col">
+              <span class="ct-spec-label">예상 웨이팅</span>
+              <strong id="metric-wait" class="ct-spec-val">-</strong>
+            </div>
+            <div class="ct-spec-col">
+              <span class="ct-spec-label">출발지 거리</span>
+              <strong id="metric-dist" class="ct-spec-val">-</strong>
+            </div>
+          </div>
+
+          <div class="ct-ticket-body">
+            <div id="winner-hours-row" class="ct-hours-bar"></div>
+            <div id="winner-wait-detail" class="ct-wait-stat-bar hidden"></div>
+            <div id="cutoff-warning-box" class="ct-cutoff-alert hidden"></div>
+
+            <!-- Editorial Decision Report -->
+            <div class="ct-reason-report">
+              <div id="reason-title" class="ct-reason-head">선정 리포트</div>
+              <p id="reason-summary" class="ct-reason-body"></p>
+              <ul id="reason-breakdown" class="ct-reason-steps"></ul>
+            </div>
+
+            <!-- External Live Store Links -->
+            <div class="ct-store-links">
+              <a id="link-naver-place" class="ct-store-btn naver" href="#" target="_blank" rel="noopener noreferrer">
+                <span class="ct-brand-dot">N</span>
+                <div class="ct-store-btn-txt">
+                  <strong>네이버 식당 바로보기</strong>
+                  <span id="naver-query-caption">매장 상세 · 메뉴 · 리뷰</span>
+                </div>
+                <span class="ct-ext-arr">↗</span>
+              </a>
+
+              <div class="ct-store-subgrid">
+                <a id="link-catchtable" class="ct-store-btn catch" href="#" target="_blank" rel="noopener noreferrer">
+                  <span class="ct-brand-dot">C</span>
+                  <strong>캐치테이블 웨이팅</strong>
+                  <span class="ct-ext-arr">↗</span>
+                </a>
+                <a id="link-kakao-place" class="ct-store-btn kakao" href="#" target="_blank" rel="noopener noreferrer">
+                  <span class="ct-brand-dot">K</span>
+                  <strong>카카오맵 매장</strong>
+                  <span class="ct-ext-arr">↗</span>
+                </a>
+              </div>
+            </div>
+
+            <div id="data-source-note" class="ct-source-caption"></div>
+          </div>
+        </article>
+
+        <!-- Optimal Route & Detailed Bus Arrival / Transfer Card -->
+        <div id="route-section-card" class="ct-card">
+          <div class="ct-card-head">
+            <div>
+              <span class="ct-step-num">OPTIMAL ROUTE</span>
+              <h3 class="ct-card-title">가는 길 &amp; 대중교통 안내</h3>
+              <p id="route-origin-label" class="ct-route-sub">출발지 → 도착지</p>
+            </div>
+            <button id="btn-relocate-route" class="ct-mini-btn" type="button">현위치 재탐색</button>
+          </div>
+
+          <!-- CatchTable 4-Mode Selector (Walk / Transit / Taxi / Car) -->
+          <div class="ct-mode-tabs four-modes" id="route-mode-tabs" role="tablist">
+            <button type="button" class="ct-mode-tab active" data-mode="walk">
+              <span>도보</span>
+              <strong id="eta-walk">-분</strong>
+            </button>
+            <button type="button" class="ct-mode-tab" data-mode="transit">
+              <span>대중교통</span>
+              <strong id="eta-transit">-분</strong>
+            </button>
+            <button type="button" class="ct-mode-tab" data-mode="taxi">
+              <span>택시</span>
+              <strong id="eta-taxi">-분</strong>
+            </button>
+            <button type="button" class="ct-mode-tab" data-mode="drive">
+              <span>자차</span>
+              <strong id="eta-drive">-분</strong>
+            </button>
+          </div>
+
+          <div id="route-summary-bar" class="ct-route-bar">최적 경로를 계산하고 있어요...</div>
+
+          <!-- Kakao T Style Taxi Fare & Late-Night Surcharge Card -->
+          <div id="taxi-detail-panel" class="ct-taxi-wrap hidden"></div>
+
+          <!-- Detailed Bus Arrival & Transfer Step-by-Step Cards -->
+          <div id="transit-detail-panel" class="ct-transit-wrap hidden"></div>
+
+          <!-- Interactive OpenStreetMap -->
+          <div class="ct-map-box">
+            <div id="route-map" class="leaflet-map"></div>
+            <svg id="fallback-map-svg" class="fallback-map-svg hidden" viewBox="0 0 600 300" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+
+          <div class="ct-dir-grid">
+            <a id="link-naver-dir" class="ct-dir-btn naver" href="#" target="_blank" rel="noopener noreferrer">
+              네이버 빠른길찾기 ↗
+            </a>
+            <a id="link-kakao-dir" class="ct-dir-btn kakao" href="#" target="_blank" rel="noopener noreferrer">
+              카카오맵 길찾기 ↗
+            </a>
+          </div>
+        </div>
+
+        <!-- Candidate Ranking Comparison -->
+        <div class="ct-card">
+          <div class="ct-card-head">
+            <div>
+              <span class="ct-step-num">RANKING</span>
+              <h3 class="ct-card-title">전체 투표 순위 비교</h3>
+            </div>
+            <button id="btn-next-rank" class="ct-mini-btn accent" type="button">다음 순위 보기 →</button>
+          </div>
+          <div id="candidate-list" class="ct-rank-list"></div>
+        </div>
+
+        <!-- Result Bottom Controls -->
+        <div class="ct-bottom-actions">
+          <button id="btn-revote" class="ct-btn-outline" type="button">
+            같은 위치·조건으로 재투표하기
+          </button>
+          <button id="btn-reset-bottom" class="ct-btn-text-reset" type="button">
+            모든 위치·필터 초기화하고 처음으로
+          </button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ==================== FORTUNE COOKIE "짜잔!" REVEAL MODAL ==================== -->
+  <div id="fortune-overlay" class="fc-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="fc-winner-title">
+    <div id="fc-confetti-stage" class="fc-confetti-stage" aria-hidden="true"></div>
+
+    <div class="fc-stage">
+      <div class="fc-eyebrow">TODAY'S FORTUNE DINING</div>
+
+      <!-- Interactive Cookie Visual (Whole -> Cracks into Left & Right Halves!) -->
+      <div id="fc-cookie-scene" class="fc-cookie-scene" tabindex="0" role="button" aria-label="포츈쿠키 열기">
+        <div class="fc-glow-ring" aria-hidden="true"></div>
+
+        <!-- Left Half of Fortune Cookie -->
+        <svg class="fc-half fc-half-left" viewBox="0 0 140 140" aria-hidden="true">
+          <defs>
+            <linearGradient id="cookieGradL" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFD584" />
+              <stop offset="55%" stop-color="#F2A93B" />
+              <stop offset="100%" stop-color="#C97816" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M72,22 C34,20 14,54 20,90 C25,116 52,126 70,112 C76,107 75,86 70,74 C65,60 76,34 72,22 Z"
+            fill="url(#cookieGradL)"
+            stroke="#A85E08"
+            stroke-width="2.5"
+          />
+          <path d="M36,56 C42,44 55,36 66,36" fill="none" stroke="#FFE9B8" stroke-width="3" stroke-linecap="round" opacity="0.7" />
+        </svg>
+
+        <!-- Right Half of Fortune Cookie -->
+        <svg class="fc-half fc-half-right" viewBox="0 0 140 140" aria-hidden="true">
+          <defs>
+            <linearGradient id="cookieGradR" x1="100%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#FFE09E" />
+              <stop offset="50%" stop-color="#F3AD42" />
+              <stop offset="100%" stop-color="#C47110" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M68,22 C106,20 126,54 120,90 C115,116 88,126 70,112 C64,107 65,86 70,74 C75,60 64,34 68,22 Z"
+            fill="url(#cookieGradR)"
+            stroke="#A85E08"
+            stroke-width="2.5"
+          />
+          <path d="M104,58 C98,44 86,37 75,37" fill="none" stroke="#FFE9B8" stroke-width="3" stroke-linecap="round" opacity="0.65" />
+        </svg>
+
+        <!-- Center Crease Shadow before crack -->
+        <div class="fc-crease" aria-hidden="true"></div>
+      </div>
+
+      <!-- Prompt before crack -->
+      <div id="fc-pre-prompt" class="fc-pre-prompt">
+        <div class="fc-prompt-title">운명의 식당이 정해졌어요!</div>
+        <div class="fc-prompt-sub">포츈쿠키를 터치해서 열어보세요</div>
+      </div>
+
+      <!-- Unfurled Fortune Paper Slip ("짜잔!") -->
+      <div id="fc-paper-slip" class="fc-paper-slip hidden">
+        <div class="fc-slip-inner">
+          <div class="fc-slip-header">
+            <span class="fc-slip-line"></span>
+            <span id="fc-slip-tag" class="fc-slip-tag">LUCKY TABLE</span>
+            <span class="fc-slip-line"></span>
+          </div>
+
+          <p id="fc-fortune-quote" class="fc-fortune-quote">
+            “망설임 끝에 찾은 완벽한 한 끼, 오늘 메뉴 선택은 대성공!”
+          </p>
+
+          <div class="fc-reveal-box">
+            <span class="fc-reveal-label">오늘 우리가 갈 곳은</span>
+            <h2 id="fc-winner-title" class="fc-winner-title">식당명</h2>
+            <div id="fc-winner-sub" class="fc-winner-sub">카테고리 · 거리</div>
+            <div id="fc-winner-menus" class="fc-winner-menus"></div>
+          </div>
+
+          <button id="btn-fc-confirm" class="ct-btn-scarlet fc-confirm-btn" type="button">
+            짜잔! 가는 길 &amp; 상세 결과 보기
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="ct-toast hidden" role="status"></div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script src="/app.js"></script>
+</body>
+</html>
