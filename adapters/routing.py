@@ -279,7 +279,7 @@ def _find_osm_bus_stops(lat, lng, radius_m=580, limit=5):
     stops.sort(key=lambda s: s["walk_meters"])
     res = stops[:limit]
     with _CACHE_LOCK:
-        if len(_STOP_CACHE) > 256:
+        if len(_STOP_CACHE) > 64:
             _STOP_CACHE.clear()
         _STOP_CACHE[cache_key] = (res, now)
     return res
@@ -336,7 +336,7 @@ def _fetch_naver_stop_buses(stop_name, area_hint=""):
             )
 
     with _CACHE_LOCK:
-        if len(_NAVER_STOP_CACHE) > 256:
+        if len(_NAVER_STOP_CACHE) > 64:
             _NAVER_STOP_CACHE.clear()
         _NAVER_STOP_CACHE[q] = entries
     return entries

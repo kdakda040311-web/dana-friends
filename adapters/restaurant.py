@@ -35,6 +35,7 @@ _OSM_CACHE = {}
 _NAVER_CIRCUIT_DOWN_UNTIL = 0.0
 _OSM_CIRCUIT_DOWN_UNTIL = 0.0
 _CACHE_LOCK = threading.Lock()
+_LIVE_FETCH_SEM = threading.Semaphore(3)  # Cap concurrent HTML downloads in RAM for 512MB Render Free Tier
 
 DESKTOP_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -359,12 +360,16 @@ def _http_get_text(url, user_agent=DESKTOP_UA, timeout=3.2):
             "Accept-Encoding": "gzip",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        enc = (resp.headers.get("Content-Encoding") or "").lower()
-        if "gzip" in enc or raw[:2] == b"\x1f\x8b":
-            raw = gzip.decompress(raw)
-        return raw.decode("utf-8", "ignore")
+    with _LIVE_FETCH_SEM:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(1_800_000)
+            enc = (resp.headers.get("Content-Encoding") or "").lower()
+            if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+                try:
+                    raw = gzip.decompress(raw)
+                except Exception:
+                    pass
+            return raw.decode("utf-8", "ignore")
 
 
 def _is_peak_cutoff_window(now_dt):
@@ -709,7 +714,7 @@ def _try_live_naver_place_intel(name, origin_lat, origin_lng, clean_area, broad_
             break
 
     with _CACHE_LOCK:
-        if len(_NAVER_LIVE_CACHE) > 256:
+        if len(_NAVER_LIVE_CACHE) > 64:
             _NAVER_LIVE_CACHE.clear()
         _NAVER_LIVE_CACHE[cache_key] = best_info
     return best_info
@@ -1245,35 +1250,39 @@ def search_nearby_restaurants(query, origin_lat=None, origin_lng=None, origin_na
         area_q = f"{area} {q}".strip() if area and area not in q else q
         broad_q = f"{broad} {q}".strip() if broad and broad not in q else q
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             f_places_area = pool.submit(_ac_naver_place_list, area_q)
-            f_places_broad = (
-                pool.submit(_ac_naver_place_list, broad_q)
-                if broad_q != area_q
-                else None
-            )
             f_ac_area = pool.submit(_ac_naver_suggest, area_q)
             f_ac_broad = pool.submit(_ac_naver_suggest, broad_q if broad_q != area_q else q)
 
-            for fut, fallback_area in ((f_places_area, area), (f_places_broad, broad)):
-                if fut is None:
-                    continue
+            area_places = []
+            try:
+                area_places = f_places_area.result()
+            except Exception:
+                pass
+
+            # Only fetch broader-region HTML if exact dong returned fewer than 3 real places (cuts RAM & bandwidth in half!)
+            broad_places = []
+            if len(area_places) < 3 and broad_q != area_q:
                 try:
-                    for p in fut.result():
-                        d_lbl = p.get("distance_label") or ""
-                        # Filter out distant places way beyond user's configured radius
-                        km_m = re.match(r"^(\d+(?:\.\d+)?)\s*km$", d_lbl.strip(), re.IGNORECASE)
-                        if km_m and float(km_m.group(1)) > max(radius_val * 1.6, radius_val + 1.5):
-                            continue
-                        _add(
-                            p["name"],
-                            p["category"],
-                            p.get("address") or fallback_area,
-                            d_lbl or f"반경 {radius_val:g}km 부근",
-                            "naver_place",
-                        )
+                    broad_places = _ac_naver_place_list(broad_q)
                 except Exception:
                     pass
+
+            for plist, fallback_area in ((area_places, area), (broad_places, broad)):
+                for p in plist:
+                    d_lbl = p.get("distance_label") or ""
+                    # Filter out distant places way beyond user's configured radius
+                    km_m = re.match(r"^(\d+(?:\.\d+)?)\s*km$", d_lbl.strip(), re.IGNORECASE)
+                    if km_m and float(km_m.group(1)) > max(radius_val * 1.6, radius_val + 1.5):
+                        continue
+                    _add(
+                        p["name"],
+                        p["category"],
+                        p.get("address") or fallback_area,
+                        d_lbl or f"반경 {radius_val:g}km 부근",
+                        "naver_place",
+                    )
 
             raw_sugs = []
             for fut in (f_ac_area, f_ac_broad):
@@ -1306,7 +1315,7 @@ def search_nearby_restaurants(query, origin_lat=None, origin_lng=None, origin_na
 
     final = results[:limit]
     with _CACHE_LOCK:
-        if len(_AUTOCOMPLETE_CACHE) > 256:
+        if len(_AUTOCOMPLETE_CACHE) > 64:
             _AUTOCOMPLETE_CACHE.clear()
         _AUTOCOMPLETE_CACHE[cache_key] = (final, now_ts)
     return final

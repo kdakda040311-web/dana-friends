@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency HTTP + SSE server for '단아와 친구들' with full input & concurrency hardening."""
+import gc
+import gzip
 import json
 import mimetypes
 import os
@@ -8,6 +10,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 import urllib.parse
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +34,12 @@ from adapters.restaurant import search_nearby_restaurants  # noqa: E402
 from adapters.routing import compute_routes  # noqa: E402
 import db  # noqa: E402
 import engine  # noqa: E402
+
+# Reduce per-thread stack from default 8MB to 256KB for Render 512MB Free Tier safety
+try:
+    threading.stack_size(256 * 1024)
+except (ValueError, RuntimeError):
+    pass
 
 load_env()
 db.init_db()
@@ -80,8 +89,10 @@ class EventBroker:
         self._clients = set()
 
     def subscribe(self):
-        q = queue.Queue(maxsize=32)
+        q = queue.Queue(maxsize=16)
         with self._lock:
+            if len(self._clients) >= 60:
+                self._clients.pop()
             self._clients.add(q)
         return q
 
@@ -210,11 +221,20 @@ class AppHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
+    def _accepts_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
     def _send_json(self, data, status=200, set_voter_cookie=None):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        use_gz = len(body) > 1024 and self._accepts_gzip()
+        if use_gz:
+            body = gzip.compress(body, compresslevel=5)
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             if set_voter_cookie:
@@ -252,11 +272,18 @@ class AppHandler(BaseHTTPRequestHandler):
         elif path.suffix == ".html":
             ctype = "text/html; charset=utf-8"
         data = path.read_bytes()
+        use_gz = len(data) > 1024 and path.suffix in (".html", ".css", ".js", ".svg") and self._accepts_gzip()
+        if use_gz:
+            data = gzip.compress(data, compresslevel=6)
+        cache_hdr = "public, max-age=300" if path.suffix in (".css", ".js", ".svg") else "no-cache"
         try:
             self.send_response(200)
             self.send_header("Content-Type", ctype or "application/octet-stream")
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", cache_hdr)
             self.end_headers()
             self._safe_write(data)
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -274,12 +301,13 @@ class AppHandler(BaseHTTPRequestHandler):
             return
 
         q = BROKER.subscribe()
+        deadline = time.time() + 600  # 10-min max SSE lifetime prevents zombie threads & Render hour burn
         try:
             self.wfile.write(b": connected\n\n")
             self.wfile.flush()
-            while True:
+            while time.time() < deadline:
                 try:
-                    msg = q.get(timeout=15)
+                    msg = q.get(timeout=25)
                     self.wfile.write(msg.encode("utf-8"))
                     self.wfile.flush()
                 except queue.Empty:
@@ -661,6 +689,7 @@ class AppHandler(BaseHTTPRequestHandler):
 
             broadcast_state("closed")
             self._send_json(build_public_state(voter_id=voter_id, host_token=host_token))
+            gc.collect()
             return
 
         if path == "/api/revote":

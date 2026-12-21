@@ -153,7 +153,7 @@ def tally_and_decide(
             "tie_note": "",
         }
 
-    workers = min(6, max(1, len(prepared)))
+    workers = min(3, max(1, len(prepared)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         all_cands = list(pool.map(_enrich_one, prepared))
 

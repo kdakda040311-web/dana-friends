@@ -223,7 +223,7 @@ def reverse_geocode_detail(lat, lng):
 
     detail = _compute_reverse_detail(la, ln)
     with _CACHE_LOCK:
-        if len(_REVERSE_CACHE) > 512:
+        if len(_REVERSE_CACHE) > 64:
             _REVERSE_CACHE.clear()
         _REVERSE_CACHE[cache_key] = (detail, now)
     return detail

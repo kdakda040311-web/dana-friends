@@ -3,7 +3,7 @@ services:
     name: dana-and-friends
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: "true"
     startCommand: python3 server.py
     healthCheckPath: /healthz
     envVars:
@@ -11,3 +11,5 @@ services:
         value: Asia/Seoul
       - key: PYTHON_VERSION
         value: "3.11.8"
+      - key: MALLOC_ARENA_MAX
+        value: "2"

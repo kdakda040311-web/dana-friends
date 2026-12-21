@@ -355,7 +355,7 @@
           if (err && err.name === "AbortError") return;
           dropdownEl.classList.add("hidden");
         }
-      }, 220);
+      }, 380);
     });
 
     inputEl.addEventListener("blur", () => {
@@ -1397,10 +1397,16 @@
     }
   }
 
-  function connectSSE() {
+  function disconnectSSE() {
     if (app.eventSource) {
       try { app.eventSource.close(); } catch {}
+      app.eventSource = null;
     }
+  }
+
+  function connectSSE() {
+    if (document.hidden) return;
+    disconnectSSE();
     const es = new EventSource("/api/events");
     app.eventSource = es;
     es.onopen = () => {
@@ -1420,17 +1426,26 @@
   // ---- Event Bindings ----
   function bindEvents() {
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") refreshState();
+      if (document.visibilityState === "visible") {
+        refreshState();
+        connectSSE();
+      } else {
+        // Pause SSE in background tabs so Render free instance can sleep & save hours/RAM
+        disconnectSSE();
+      }
     });
     window.addEventListener("online", () => {
-      refreshState();
-      connectSSE();
+      if (!document.hidden) {
+        refreshState();
+        connectSSE();
+      }
     });
     setInterval(() => {
+      if (document.hidden) return;
       if (!app.eventSource || app.eventSource.readyState !== EventSource.OPEN) {
         refreshState();
       }
-    }, 8000);
+    }, 15000);
 
     // Fortune Cookie interaction bindings
     $("fc-cookie-scene").addEventListener("click", crackFortuneCookie);

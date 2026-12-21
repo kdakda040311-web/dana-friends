@@ -149,6 +149,7 @@ def start_session(
                 "SELECT round_num FROM session_state WHERE id = ?", (SESSION_ID,)
             ).fetchone()
             next_round = (cur["round_num"] if cur else 0) + 1
+            conn.execute("DELETE FROM submissions WHERE session_id = ?", (SESSION_ID,))
             conn.execute(
                 """
                 UPDATE session_state
@@ -202,6 +203,7 @@ def reset_session():
             ).fetchone()
             next_round = (cur["round_num"] if cur else 0) + 1
             conn.execute("DELETE FROM submissions WHERE session_id = ?", (SESSION_ID,))
+            conn.execute("DELETE FROM submissions WHERE session_id = ?", (SESSION_ID,))
             conn.execute(
                 """
                 UPDATE session_state
@@ -241,6 +243,7 @@ def revote_keep_settings():
                 "SELECT round_num FROM session_state WHERE id = ?", (SESSION_ID,)
             ).fetchone()
             next_round = (cur["round_num"] if cur else 0) + 1
+            conn.execute("DELETE FROM submissions WHERE session_id = ?", (SESSION_ID,))
             conn.execute(
                 """
                 UPDATE session_state
